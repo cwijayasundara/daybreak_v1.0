@@ -75,6 +75,16 @@ def test_duplicate_check_ignores_case():
     _check_unique(["plain", "analyst"], "prompts")
 
 
+@pytest.mark.parametrize("field", ["readonly", "runtime"])
+@pytest.mark.parametrize("value", ['"false"', '"no"', "1", '"yes"'])
+def test_tool_flags_must_be_yaml_bools(tmp_path, settings, field, value):
+    cat = _copy(tmp_path, settings)
+    path = cat / "servers/people-directory.yaml"
+    path.write_text(path.read_text().replace(f"{field}: true", f"{field}: {value}", 1))
+    with pytest.raises(CatalogueError, match=rf"servers/people-directory\.yaml.*{field}.*true or false"):
+        load_catalogue(cat, settings.skills_dir)
+
+
 def test_missing_frontmatter_names_the_file(tmp_path, settings):
     cat = _copy(tmp_path, settings)
     (cat / "prompts/analyst.md").write_text("no frontmatter here")

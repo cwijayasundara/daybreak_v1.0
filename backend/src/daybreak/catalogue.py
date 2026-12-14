@@ -116,6 +116,14 @@ def _files(folder: Path, suffix: str) -> list[Path]:
     return sorted(folder.glob(f"*{suffix}")) if folder.is_dir() else []
 
 
+def _flag(t: dict, key: str, where: str) -> bool:
+    """A tool flag must be a real YAML bool: "false" or "no" as strings would otherwise load as True."""
+    value = t.get(key, False)
+    if not isinstance(value, bool):
+        raise CatalogueError(f"{where}: tool {t['name']!r}: {key} must be true or false, not {value!r}")
+    return value
+
+
 def _load_server(path: Path, where: str) -> ServerDef:
     data = _load_yaml(path, where)
     _need(data, where, "name", "description", "module", "tools")
@@ -123,8 +131,8 @@ def _load_server(path: Path, where: str) -> ServerDef:
     for t in data["tools"] or []:
         if not isinstance(t, dict) or "name" not in t:
             raise CatalogueError(f"{where}: every tool needs a name")
-        tools.append(ToolDef(name=t["name"], readonly=bool(t.get("readonly", False)),
-                             runtime=bool(t.get("runtime", False)), description=str(t.get("description", ""))))
+        tools.append(ToolDef(name=t["name"], readonly=_flag(t, "readonly", where),
+                             runtime=_flag(t, "runtime", where), description=str(t.get("description", ""))))
     _check_unique([t.name for t in tools], where)
     return ServerDef(id=path.stem, name=data["name"], description=data["description"], icon=str(data.get("icon", "")),
                      module=data["module"], requires=tuple(data.get("requires") or ()), tools=tuple(tools),
