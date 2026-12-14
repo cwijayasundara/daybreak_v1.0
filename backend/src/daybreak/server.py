@@ -7,20 +7,24 @@ import socket
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolMessage
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from daybreak.appstore import AppStore, Blocked, NotFound
 from daybreak.browser_check import BrowserChecker
+from daybreak.catalogue import load_catalogue
 from daybreak.db import open_database
 from daybreak.objects import open_object_store
 from daybreak.config import Settings, load_settings
 from daybreak.delivery import build_outbox
 from daybreak.enterprise_data import USERS, AccessDenied, BadQuery, EnterpriseData
 from daybreak.persistence import memory_namespace, open_persistence
+from daybreak.recipe import Recipe, RecipeError, from_template, legacy_recipe, normalize, stale_parts
+from daybreak.runtime_calls import RuntimeCaller, data_gate
 
 SDK = Path(__file__).parent / "sdk" / "daybreak.js"
 APP_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
@@ -35,6 +39,8 @@ class Platform:
                               open_database(settings.database_url, settings.data_dir, settings.registry_schema),
                               open_object_store(settings))
         self.data = EnterpriseData(settings.data_dir / "enterprise.db")
+        self.catalogue = load_catalogue(settings.catalogue_dir, settings.skills_dir)
+        self.caller = RuntimeCaller(self.catalogue, settings, self.data)
         self.browser = (None if settings.browser_check == "off"
                         else BrowserChecker(self.data, required=settings.browser_check == "required"))
         self._judge = judge
@@ -64,6 +70,17 @@ class Platform:
             from daybreak.judge import LLMJudge
             self._judge = LLMJudge(self.settings)
         return self._judge
+
+    def recipe_of(self, app: dict) -> Recipe:
+        """The app's draft recipe; a legacy app (no stored recipe) gets the legacy recipe."""
+        return Recipe.from_json(app["recipe"]) if app["recipe"] is not None else legacy_recipe(self.catalogue)
+
+    def version_recipe_of(self, app_id: str, n: int) -> Recipe:
+        raw = self.store.version_recipe(app_id, n)
+        return Recipe.from_json(raw) if raw is not None else legacy_recipe(self.catalogue)
+
+    def stale(self, recipe: Recipe) -> list[str]:
+        return stale_parts(self.catalogue, recipe, self.settings)
 
     async def data_tools_for(self, owner: str) -> list:
         if self._data_tools is not None:
@@ -180,11 +197,17 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     class NewApp(BaseModel):
         name: str
         description: str = ""
+        template: str | None = None
+        recipe: dict | None = None
 
     def app_view(p: Platform, app: dict, user: dict) -> dict:
         out = {**app, "is_owner": app["owner"] == user["id"],
-               "owner_name": USERS.get(app["owner"], {}).get("name", app["owner"])}
-        if out["is_owner"]:
+               "owner_name": USERS.get(app["owner"], {}).get("name", app["owner"]),
+               "template": (app["recipe"] or {}).get("template") or "legacy",
+               "stale": bool(p.stale(p.recipe_of(app)))}
+        if not out["is_owner"]:
+            out.pop("recipe", None)  # the draft recipe is the owner's business
+        else:
             out["versions"] = p.store.versions(app["id"])
             out["slots"] = p.store.slots_of(app["id"])
             out["building"] = p.store.run_active(app["id"])
@@ -199,9 +222,14 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
 
     @api.post("/api/apps")
     def new_app(body: NewApp, request: Request, user: dict = Depends(current_user)):
+        p = P(request)
         try:
-            return app_view(P(request), P(request).store.create_app(user["id"], body.name, body.description), user)
-        except Blocked as e:
+            # Neither template nor recipe: the app stays legacy (recipe NULL).
+            raw = body.recipe if body.recipe is not None else (
+                from_template(p.catalogue, body.template).to_json() if body.template is not None else None)
+            recipe = None if raw is None else normalize(p.catalogue, raw, p.settings).to_json()
+            return app_view(p, p.store.create_app(user["id"], body.name, body.description, recipe=recipe), user)
+        except (Blocked, RecipeError) as e:
             raise HTTPException(400, str(e))
 
     @api.get("/api/apps/{app_id}")
@@ -214,6 +242,66 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         if not p.store.can_view(app, user["id"], user["groups"]):
             raise HTTPException(404, "no such app")
         return app_view(p, app, user)
+
+    # ---- recipes: the parts an app is built from ----
+    @api.get("/api/catalogue")
+    def catalogue(request: Request, user: dict = Depends(current_user)):
+        return P(request).catalogue.public(P(request).settings)
+
+    def recipe_view(p: Platform, app: dict) -> dict:
+        r = p.recipe_of(app)
+        pub = p.catalogue.public(p.settings)
+        cost = {f"{kind}:{e['id']}": e["tokens"]
+                for kind, key in (("server", "servers"), ("skill", "skills"), ("prompt", "prompts")) for e in pub[key]}
+        parts = [f"server:{s}" for s in r.servers] + [f"skill:{k}" for k in r.skills] + [f"prompt:{r.prompt}"]
+        return {"recipe": r.to_json(), "stale": p.stale(r), "suggestions": p.store.suggestions(app["id"]),
+                "tokens": sum(cost.get(part, 0) for part in parts)}
+
+    def save_recipe(p: Platform, app: dict, raw: dict, user: dict) -> None:
+        """Validate and store a draft recipe. Parts of the stored draft that are stale now may stay; nothing new may."""
+        allow = frozenset(p.stale(p.recipe_of(app)))
+        try:
+            recipe = normalize(p.catalogue, raw, p.settings, allow)
+        except RecipeError as e:
+            raise HTTPException(400, str(e))
+        p.store.set_draft_recipe(app["id"], recipe.to_json(), user["id"])
+
+    @api.get("/api/apps/{app_id}/recipe")
+    def get_recipe(request: Request, app: dict = Depends(owned_app)):
+        return recipe_view(P(request), app)
+
+    @api.put("/api/apps/{app_id}/recipe")
+    def put_recipe(request: Request, body: dict = Body(...), app: dict = Depends(owned_app),
+                   user: dict = Depends(current_user)):
+        p = P(request)
+        save_recipe(p, app, body, user)
+        return recipe_view(p, p.store.get_app(app["id"]))
+
+    class SuggestionAction(BaseModel):
+        accept: bool
+
+    @api.post("/api/apps/{app_id}/suggestions/{sid}")
+    def resolve_suggestion(sid: int, body: SuggestionAction, request: Request, app: dict = Depends(owned_app),
+                           user: dict = Depends(current_user)):
+        p = P(request)
+        s = next((x for x in p.store.suggestions(app["id"]) if x["id"] == sid), None)
+        if s is None:
+            raise HTTPException(404, "no such suggestion")
+        if body.accept:
+            draft = p.recipe_of(app).to_json()
+            if s["kind"] == "server":
+                server = p.catalogue.servers.get(s["part_id"])
+                draft["servers"][s["part_id"]] = s["tools"] or ([t.name for t in server.tools] if server else [])
+            elif s["kind"] == "skill":
+                draft["skills"].append(s["part_id"])
+            else:
+                draft["prompt"] = s["part_id"]
+            save_recipe(p, app, draft, user)  # 400 if the part is unavailable; the suggestion stays pending
+        try:
+            p.store.resolve_suggestion(app["id"], sid, "accepted" if body.accept else "dismissed")
+        except NotFound:
+            raise HTTPException(404, "no such suggestion")
+        return recipe_view(p, p.store.get_app(app["id"]))
 
     @api.get("/api/apps/{app_id}/audit")
     def audit(request: Request, app: dict = Depends(owned_app)):
@@ -234,6 +322,14 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         except NotFound as e:
             raise HTTPException(404, f"not found: {e}")
 
+    def stale_warning(p: Platform, out: dict, app_id: str, n: int) -> dict:
+        """Publishing or rolling back to a version with stale parts is allowed, with a warning."""
+        raw = p.store.version_recipe(app_id, n)
+        stale = p.stale(Recipe.from_json(raw)) if raw is not None else []
+        if stale:
+            out["warning"] = "stale parts: " + ", ".join(stale)
+        return out
+
     def app_event(p: Platform, app: dict, kind: str, payload: dict) -> None:
         """Wake the owner's Lanterns that watch their apps."""
         if p.lanterns.emit_app_event(app["owner"], kind, {"app_id": app["id"], "app_name": app["name"], **payload}):
@@ -244,6 +340,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     def publish(body: VersionAction, request: Request, app: dict = Depends(owned_app), user: dict = Depends(current_user)):
         p = P(request)
         out = app_view(p, guarded(lambda: p.store.publish(app["id"], body.version, user["id"], body.force)), user)
+        stale_warning(p, out, app["id"], body.version)
         app_event(p, app, "app_published", {"version": body.version})
         return out
 
@@ -251,6 +348,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     def rollback(body: VersionAction, request: Request, app: dict = Depends(owned_app), user: dict = Depends(current_user)):
         p = P(request)
         out = app_view(p, guarded(lambda: p.store.rollback(app["id"], body.version, user["id"])), user)
+        stale_warning(p, out, app["id"], body.version)
         app_event(p, app, "app_rolled_back", {"version": body.version})
         return out
 
@@ -303,6 +401,9 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     @api.post("/api/apps/{app_id}/chat")
     async def chat(body: Chat, request: Request, app: dict = Depends(owned_app), user: dict = Depends(current_user)):
         p = P(request)
+        stale = p.stale(p.recipe_of(app))
+        if stale:
+            raise HTTPException(409, "replace stale parts first: " + ", ".join(stale))
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
         if not p.store.acquire_run(app["id"], holder):
             raise HTTPException(409, "the builder is already working on this app")
@@ -369,6 +470,41 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         orderBy: list[dict] | None = None
         limit: int = 200
 
+    def running_version(p: Platform, app_id: str, where: str, n: int, user: dict) -> int:
+        """The version a running app is served from, if this viewer may reach it (as the file routes decide).
+        Any failure is 404 "no such app", so nothing is revealed about apps the viewer can't see."""
+        try:
+            app = p.store.get_app(app_id)
+            if where == "live":
+                if p.store.can_view(app, user["id"], user["groups"]) and app["published_version"] is not None:
+                    return app["published_version"]
+            elif app["owner"] == user["id"]:
+                slots = p.store.slots_of(app_id) if where == "slot" else {}
+                if n in slots:
+                    return slots[n]
+                if where == "v":
+                    return p.store.version(app_id, n)["n"]
+        except NotFound:
+            pass
+        raise HTTPException(404, "no such app")
+
+    def gate_data(request: Request, user: dict) -> None:
+        """A running app sends X-Daybreak-App: <app_id>:<where>:<n>. If it resolves for this viewer and that version
+        has a recipe, the recipe must allow the matching enterprise-data tool. Otherwise behave as before."""
+        ctx = request.headers.get("x-daybreak-app")
+        if not ctx:
+            return
+        p = P(request)
+        try:
+            app_id, where, n = ctx.rsplit(":", 2)
+            n = running_version(p, app_id, where, int(n), user)
+        except (ValueError, HTTPException):
+            return
+        raw = p.store.version_recipe(app_id, n)
+        reason = data_gate(p.catalogue, None if raw is None else Recipe.from_json(raw), request.url.path)
+        if reason:
+            raise HTTPException(403, reason)
+
     def data_call(fn):
         try:
             return fn()
@@ -379,16 +515,35 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
 
     @api.get("/api/data/datasets")
     def datasets(request: Request, user: dict = Depends(current_user)):
+        gate_data(request, user)
         return data_call(lambda: P(request).data.list_datasets(user["id"]))
 
     @api.get("/api/data/describe/{dataset}")
     def describe(dataset: str, request: Request, user: dict = Depends(current_user)):
+        gate_data(request, user)
         return data_call(lambda: P(request).data.describe(user["id"], dataset))
 
     @api.post("/api/data/query")
     def query(q: Query, request: Request, user: dict = Depends(current_user)):
+        gate_data(request, user)
         return data_call(lambda: P(request).data.query(user["id"], q.dataset, q.filters, q.groupBy,
                                                         q.metrics, q.orderBy, q.limit))
+
+    # ---- runtime tool calls from a running app: always as the viewer ----
+    class Call(BaseModel):
+        where: Literal["live", "slot", "v"]
+        n: int = 0
+        server: str
+        tool: str
+        args: dict = Field(default_factory=dict)
+
+    @api.post("/api/apps/{app_id}/call")
+    async def call(app_id: str, body: Call, request: Request, user: dict = Depends(current_user)):
+        p = P(request)
+        n = running_version(p, app_id, body.where, body.n, user)
+        status, result = await p.caller.call(user, p.version_recipe_of(app_id, n), body.server, body.tool, body.args)
+        p.store.audit(user["id"], app_id, "app_call", {"server": body.server, "tool": body.tool, "status": status})
+        return JSONResponse(result, status_code=status)
 
     # ---- hosting ----
     from daybreak import lanterns_api
