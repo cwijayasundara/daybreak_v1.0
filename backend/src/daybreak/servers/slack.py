@@ -3,7 +3,9 @@
 Live mode asks the Slack Web API as the bot but keeps only what the viewer's own Slack member may see.
 Fixture mode (used by the gate's browser check) answers from canned demo data and never touches the network.
 """
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 
 import httpx
@@ -12,6 +14,8 @@ from daybreak.enterprise_data import USERS
 from daybreak.servers import AccessDenied, ToolContext, Unavailable
 
 CACHE_SECONDS = 60
+MAX_CACHE = 1000  # entries; expired ones go first, then the oldest
+MAX_PAGES = 10    # users.conversations pages followed per channel listing
 MAX_LIMIT = 50
 PERMISSION_ERRORS = {"not_in_channel", "channel_not_found", "missing_scope", "access_denied", "restricted_action"}
 
@@ -27,11 +31,35 @@ FIXTURES = {
 }
 RESTRICTED_VIEWER = "restricted-viewer"
 
-_cache: dict[tuple, tuple[float, object]] = {}
+_cache: OrderedDict[tuple, tuple[float, object]] = OrderedDict()  # key -> (stored at, body), oldest first
+_cache_lock = threading.Lock()
 
 
 def clear_cache() -> None:
-    _cache.clear()
+    with _cache_lock:
+        _cache.clear()
+
+
+def _cache_get(key: tuple) -> object | None:
+    with _cache_lock:
+        hit = _cache.get(key)
+        if hit is None:
+            return None
+        if time.monotonic() - hit[0] < CACHE_SECONDS:
+            return hit[1]
+        del _cache[key]
+        return None
+
+
+def _cache_put(key: tuple, body: object) -> None:
+    with _cache_lock:
+        now = time.monotonic()
+        for k in [k for k, (at, _) in _cache.items() if now - at >= CACHE_SECONDS]:
+            del _cache[k]
+        _cache.pop(key, None)
+        while len(_cache) >= MAX_CACHE:
+            _cache.popitem(last=False)
+        _cache[key] = (now, body)
 
 
 def _fixture_channels(viewer: dict) -> list[str]:
@@ -48,9 +76,9 @@ def tools(ctx: ToolContext) -> dict[str, Callable]:
 
     def call(method: str, **params) -> dict:
         key = (viewer_id, method, tuple(sorted(params.items())))
-        hit = _cache.get(key)
-        if hit and time.monotonic() - hit[0] < CACHE_SECONDS:
-            return hit[1]
+        hit = _cache_get(key)
+        if hit is not None:
+            return hit
         try:
             r = httpx.get(f"{ctx.settings.slack_api_url}/{method}", params=params, timeout=10,
                           headers={"Authorization": f"Bearer {ctx.settings.slack_bot_token}"})
@@ -63,7 +91,7 @@ def tools(ctx: ToolContext) -> dict[str, Callable]:
             if code in PERMISSION_ERRORS:
                 raise AccessDenied(f"Slack refused: {code}")
             raise Unavailable(f"Slack error: {code}")
-        _cache[key] = (time.monotonic(), body)
+        _cache_put(key, body)
         return body
 
     def member_id() -> str:
@@ -75,11 +103,18 @@ def tools(ctx: ToolContext) -> dict[str, Callable]:
         return mid
 
     def my_channels() -> list[dict]:
+        """The viewer's public channels: one users.conversations call per page, not one call per channel."""
         mid = member_id()
-        out = []
-        for c in call("conversations.list", types="public_channel", limit=200).get("channels", []):
-            if mid in call("conversations.members", channel=c["id"], limit=1000).get("members", []):
-                out.append({"id": c["id"], "name": c["name"]})
+        out, cursor = [], ""
+        for _ in range(MAX_PAGES):
+            params = {"user": mid, "types": "public_channel", "limit": 200}
+            if cursor:
+                params["cursor"] = cursor
+            body = call("users.conversations", **params)
+            out += [{"id": c["id"], "name": c["name"]} for c in body.get("channels", [])]
+            cursor = (body.get("response_metadata") or {}).get("next_cursor") or ""
+            if not cursor:
+                break
         return out
 
     names = {slack_id: USERS[who]["name"] for who, slack_id in directory.items() if who in USERS}

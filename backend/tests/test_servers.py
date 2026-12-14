@@ -26,20 +26,24 @@ def ctx_for(settings, data):
 class FakeSlack:
     """Stands in for httpx.get: records calls and answers like the Slack Web API."""
 
-    def __init__(self, members=None, error=None):
+    def __init__(self, members=None, error=None, page_size=200, endless=False):
         self.calls = []
         self.members = members or {"C1": ["U1"], "C2": ["U2"]}
         self.error = error
+        self.page_size = page_size  # channels per users.conversations page
+        self.endless = endless      # always answer with another cursor
 
     def __call__(self, url, params=None, headers=None, timeout=None):
         method = url.rsplit("/", 1)[1]
         self.calls.append({"method": method, "params": params, "headers": headers, "timeout": timeout})
         if self.error:
             return FakeResponse({"ok": False, "error": self.error})
-        if method == "conversations.list":
-            return FakeResponse({"ok": True, "channels": [{"id": c, "name": f"chan-{c.lower()}"} for c in self.members]})
-        if method == "conversations.members":
-            return FakeResponse({"ok": True, "members": self.members[params["channel"]]})
+        if method == "users.conversations":
+            mine = [{"id": c, "name": f"chan-{c.lower()}"} for c, m in self.members.items() if params["user"] in m]
+            start = int(params.get("cursor") or 0)
+            nxt = start + self.page_size
+            cursor = str(nxt) if nxt < len(mine) or self.endless else ""
+            return FakeResponse({"ok": True, "channels": mine[start:nxt], "response_metadata": {"next_cursor": cursor}})
         if method == "conversations.history":
             return FakeResponse({"ok": True, "messages": [
                 {"ts": "1.0", "user": "U1", "text": "hello", "files": [{"id": "F1"}]},
@@ -129,13 +133,43 @@ def test_slack_live_filters_membership_and_caches(ctx_for, monkeypatch):
     t = slack.tools(live(ctx_for))
     assert t["list_my_channels"]() == [{"id": "C1", "name": "chan-c1"}]
     assert fake.calls[0]["headers"] == {"Authorization": "Bearer xoxb-test"}
-    assert fake.calls[0]["params"]["types"] == "public_channel"
+    assert fake.calls[0]["method"] == "users.conversations"
+    assert fake.calls[0]["params"]["types"] == "public_channel" and fake.calls[0]["params"]["user"] == "U1"
+    assert len(fake.calls) == 1  # one call for the viewer, not one per channel
     n = len(fake.calls)
     assert t["list_my_channels"]() == [{"id": "C1", "name": "chan-c1"}]
     assert len(fake.calls) == n
     with pytest.raises(AccessDenied):
         t["channel_history"](channel="C2")
     assert not any(c["method"] == "conversations.history" for c in fake.calls)
+
+
+def test_slack_channels_follow_pagination(ctx_for, monkeypatch):
+    fake = FakeSlack(members={f"C{i}": ["U1"] for i in range(5)}, page_size=2)
+    monkeypatch.setattr(slack.httpx, "get", fake)
+    assert [c["id"] for c in slack.tools(live(ctx_for))["list_my_channels"]()] == [f"C{i}" for i in range(5)]
+    assert [c["params"].get("cursor") for c in fake.calls] == [None, "2", "4"]
+
+
+def test_slack_channel_pages_are_capped(ctx_for, monkeypatch):
+    fake = FakeSlack(members={f"C{i}": ["U1"] for i in range(50)}, page_size=1, endless=True)
+    monkeypatch.setattr(slack.httpx, "get", fake)
+    assert len(slack.tools(live(ctx_for))["list_my_channels"]()) == slack.MAX_PAGES == 10
+    assert len(fake.calls) == 10
+
+
+def test_slack_cache_is_bounded(ctx_for, monkeypatch):
+    monkeypatch.setattr(slack, "MAX_CACHE", 3)
+    monkeypatch.setattr(slack.httpx, "get", FakeSlack())
+    t = slack.tools(live(ctx_for))
+    for n in range(1, 8):
+        t["channel_history"](channel="C1", limit=n)
+        assert len(slack._cache) <= 3
+    assert len(slack._cache) == 3
+    now = slack.time.monotonic()
+    monkeypatch.setattr(slack.time, "monotonic", lambda: now + slack.CACHE_SECONDS + 1)
+    t["channel_history"](channel="C1", limit=9)
+    assert len(slack._cache) == 2  # the expired entries went; the viewer's channel list was fetched again
 
 
 def test_slack_history_resolves_names_and_drops_files(ctx_for, monkeypatch):
