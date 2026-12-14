@@ -3,8 +3,8 @@
 
     uv run daybreak-migrate        # uses DAYBREAK_DATABASE_URL and DAYBREAK_S3_BUCKET from the environment / .env
 
-Registry rows are inserted with ON CONFLICT DO NOTHING, and audit ids are kept (the id sequence is moved past
-them). Conversations: every checkpoint of every thread, oldest first, with its pending writes. Threads that
+Registry rows (apps and versions with their recipes, and builder suggestions) are inserted with ON CONFLICT DO
+NOTHING, and audit and suggestion ids are kept (their id sequences are moved past them). Conversations: every checkpoint of every thread, oldest first, with its pending writes. Threads that
 already exist in Postgres are skipped. Safe to re-run.
 """
 import asyncio
@@ -15,12 +15,14 @@ from daybreak.config import load_settings
 
 
 REGISTRY_TABLES = {
-    "apps": ("id", "name", "description", "owner", "created_at", "published_version"),
-    "versions": ("app_id", "n", "created_at", "note", "checks", "verdict", "was_published"),
+    "apps": ("id", "name", "description", "owner", "created_at", "published_version", "recipe"),
+    "versions": ("app_id", "n", "created_at", "note", "checks", "verdict", "was_published", "recipe"),
     "slots": ("app_id", "slot", "version"),
     "shares": ("app_id", "principal"),
     "audit": ("id", "ts", "actor", "app_id", "action", "detail"),
+    "app_suggestions": ("id", "app_id", "kind", "part_id", "tools", "reason", "status", "created_at"),
 }
+SERIAL_TABLES = ("audit", "app_suggestions")  # ids are kept, so their sequences are moved past them
 
 
 def migrate_registry(settings) -> None:
@@ -33,7 +35,13 @@ def migrate_registry(settings) -> None:
     dst = PostgresDatabase(settings.database_url, settings.registry_schema)
     try:
         with sqlite3.connect(src_path) as src:
-            for table, cols in REGISTRY_TABLES.items():
+            for table, wanted in REGISTRY_TABLES.items():
+                # An older platform.db may predate a table or column (recipes, suggestions): copy what it has.
+                have = {r[1] for r in src.execute(f"PRAGMA table_info({table})")}
+                cols = tuple(c for c in wanted if c in have)
+                if not cols:
+                    print(f"registry: {table}: not in sqlite, skipped")
+                    continue
                 rows = src.execute(f"SELECT {', '.join(cols)} FROM {table}").fetchall()
                 before = dst.execute(f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
                 sql = (f"INSERT INTO {table} ({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))}) "
@@ -42,7 +50,9 @@ def migrate_registry(settings) -> None:
                     dst.execute(sql, tuple(row))
                 after = dst.execute(f"SELECT COUNT(*) AS n FROM {table}")[0]["n"]
                 print(f"registry: {table}: {len(rows)} in sqlite, {after - before} new in postgres")
-        dst.execute("SELECT setval(pg_get_serial_sequence('audit', 'id'), GREATEST((SELECT MAX(id) FROM audit), 1))")
+        for table in SERIAL_TABLES:
+            dst.execute(f"SELECT setval(pg_get_serial_sequence('{table}', 'id'), "
+                        f"GREATEST((SELECT MAX(id) FROM {table}), 1))")
     finally:
         dst.close()
 

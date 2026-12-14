@@ -167,10 +167,13 @@ async def test_migration_copies_the_registry(settings, monkeypatch):
     from daybreak.db import PostgresDatabase
 
     src = AppStore(settings.data_dir)  # SQLite registry
-    app = src.create_app("alice", "Migrated app")
+    recipe = {"template": "blank", "servers": {"people-directory": ["list_people"]}, "skills": ["daybreak-app"],
+              "prompt": "plain", "hashes": {}}
+    app = src.create_app("alice", "Migrated app", recipe=recipe)
     write_app(src, app["id"])
     with src.checkout(app["id"]) as ws:
-        n = src.snapshot(app["id"], "v1", ws)
+        n = src.snapshot(app["id"], "v1", ws, recipe=recipe)
+    suggestion = src.add_suggestion(app["id"], "skill", "charts", [], "draw it")
     src.record_checks(app["id"], n, {"passed": True, "issues": []})
     src.record_verdict(app["id"], n, {"pass": True, "score": 0.9, "summary": "ok", "issues": []})
     src.set_slot(app["id"], 3, n)
@@ -189,6 +192,10 @@ async def test_migration_copies_the_registry(settings, monkeypatch):
         assert got["published_version"] == n and got["shares"] == ["sales"]
         assert dst.slots_of(app["id"]) == {3: n}
         assert dst.version(app["id"], n)["verdict"]["pass"] is True
+        assert got["recipe"] == recipe and dst.version_recipe(app["id"], n) == recipe
+        assert dst.suggestions(app["id"]) == [suggestion]
+        later = dst.add_suggestion(app["id"], "prompt", "analyst", [], "r")  # the id sequence moved past copied ids
+        assert later["id"] > suggestion["id"]
         assert [a["id"] for a in dst.audit_log(app["id"])] == [a["id"] for a in audit_src]
         dst.audit("alice", app["id"], "after_migration", {})  # the id sequence moved past copied ids
         assert dst.audit_log(app["id"])[0]["id"] > audit_src[0]["id"]
