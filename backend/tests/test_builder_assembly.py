@@ -47,6 +47,8 @@ def test_prompt_without_enterprise_data_omits_dataset_tools(cat, settings):
     text = build_system_prompt("Alice", r, cat)
     assert "list_datasets" not in text and "query_dataset" not in text
     assert "list_people" in text and "get_person" not in text
+    assert "data-access" not in text
+    assert "/skills/data-access/SKILL.md" in build_system_prompt("Alice", legacy_recipe(cat), cat)
 
 
 def test_plain_prompt_has_no_voice_section(cat, settings):
@@ -174,5 +176,28 @@ def test_chat_emits_suggestion_and_cleans_skills(settings, monkeypatch, fail):
             assert events[-1]["type"] == "error"
         else:
             assert {"type": "suggestion", "suggestion": {"id": 7, "kind": "skill", "part_id": "charts"}} in events
+    finally:
+        p.store.db.close()
+
+
+STALE = Recipe(template="gone", servers={"retired-server": ("old_tool",), "people-directory": ("list_people",)},
+               skills=("daybreak-app", "retired-skill"), prompt="retired-prompt", hashes={})
+
+
+def test_prompt_tolerates_stale_parts(cat):
+    text = build_system_prompt("Alice", STALE, cat)
+    assert "retired-server" in text and "not in the catalogue" in text and "list_people" in text
+    assert "retired-skill" in text and "## Voice and priorities" not in text
+
+
+def test_messages_route_with_stale_recipe(offline):
+    from langgraph.checkpoint.memory import InMemorySaver
+    p = Platform(offline, judge=FakeJudge(), checkpointer=InMemorySaver(), data_tools=[])
+    try:
+        app = p.store.create_app("alice", "Stale", recipe=STALE.to_json())
+        with TestClient(create_app(offline, p)) as c:
+            c.post("/api/login", json={"user": "alice"})
+            r = c.get(f"/api/apps/{app['id']}/messages")
+        assert r.status_code == 200 and r.json() == []
     finally:
         p.store.db.close()

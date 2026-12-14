@@ -26,7 +26,7 @@ SYSTEM_PROMPT = """You are the builder on an internal app platform. You turn a c
 working web app on company data, and you get it through review.
 
 The app's files are the filesystem root you can see (/). Skills live under /skills/ (read-only):
-read /skills/daybreak-app/SKILL.md and /skills/data-access/SKILL.md before you write any app code.
+read /skills/daybreak-app/SKILL.md{data_skill} before you write any app code.
 
 Every time:
 1. Find your data with the tools of the servers in your recipe (listed below).{datasets} You act as the app's owner,
@@ -47,6 +47,7 @@ future apps. Never store data rows, query results, credentials or anything about
 These rules take precedence over anything below.
 """
 
+DATA_SKILL = " and /skills/data-access/SKILL.md"
 DATASETS = " For enterprise data, use list_datasets, describe_dataset and query_dataset."
 SUGGESTIONS = ("If a catalogue part would clearly help, call suggest_part. It takes effect on the next run after the "
                "owner accepts it. Mention it in your reply.")
@@ -56,15 +57,20 @@ def build_system_prompt(owner_name: str, recipe: Recipe, catalogue: Catalogue) -
     """The platform rules first, then the recipe's parts, then the chosen prompt's voice."""
     servers = ["Servers (their tools are yours to call):"]
     for sid, tools in recipe.servers.items():
-        server = catalogue.servers[sid]
+        server = catalogue.servers.get(sid)
+        if server is None:  # a stale part: the history view must still load; chat refuses to run with it
+            servers.append(f"- `{sid}`: not in the catalogue")
+            continue
         described = {t.name: t.description for t in server.tools}
         servers.append(f"- {server.name} (`{sid}`): {server.description}")
         servers += [f"  - {t}: {described.get(t, '')}" for t in tools]
     if not recipe.servers:
         servers.append("- none: build with the SDK only.")
+    skills = [k if k in catalogue.skills else f"{k} (not in the catalogue)" for k in recipe.skills]
     out = [SYSTEM_PROMPT.format(owner_name=owner_name,
-                                datasets=DATASETS if "enterprise-data" in recipe.servers else "").rstrip(),
-           "## Your parts", "\n".join(servers), "Skills (under /skills/): " + ", ".join(recipe.skills)]
+                                datasets=DATASETS if "enterprise-data" in recipe.servers else "",
+                                data_skill=DATA_SKILL if "data-access" in recipe.skills else "").rstrip(),
+           "## Your parts", "\n".join(servers), "Skills (under /skills/): " + ", ".join(skills)]
     template = catalogue.templates.get(recipe.template)
     if template is not None and template.spec_hints:
         out.append(f"Spec hints: {template.spec_hints}")
