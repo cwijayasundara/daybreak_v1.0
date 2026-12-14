@@ -103,6 +103,8 @@ async def test_suggest_part_records_pending(store, cat, settings):
     ({"kind": "server", "part_id": "people-directory", "tools": ["send_email"]}, "has no tool"),
     ({"kind": "server", "part_id": "slack-read"}, "not connected"),
     ({"kind": "widget", "part_id": "x"}, "kind must be"),
+    ({"kind": "skill", "part_id": "daybreak-app"}, "added automatically"),
+    ({"kind": "skill", "part_id": "data-access"}, "added automatically; suggest the server instead"),
 ])
 async def test_suggest_part_refuses_bad_parts(store, cat, settings, args, error):
     app = store.create_app("alice", "Charts")

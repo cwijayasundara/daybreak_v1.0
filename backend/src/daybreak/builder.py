@@ -174,8 +174,13 @@ def _suggestion_error(kind: str, part_id: str, tools: list[str], recipe: Recipe,
         if part_id in recipe.servers and set(tools or have) <= set(recipe.servers[part_id]):
             return f"{part_id} is already in the recipe"
     elif kind == "skill":
-        if part_id not in catalogue.skills:
+        skill = catalogue.skills.get(part_id)
+        if skill is None:
             return f"no skill {part_id!r} in the catalogue"
+        if skill.requires_server:  # comes with its server, so the server is what to suggest
+            return f"{part_id} is added automatically; suggest the server instead ({skill.requires_server})"
+        if skill.locked:
+            return f"{part_id} is added automatically"
         if part_id in recipe.skills:
             return f"{part_id} is already in the recipe"
     elif kind == "prompt":
