@@ -18,6 +18,7 @@ class Settings:
     ollama_num_ctx: int
     ollama_think: bool
     skills_dir: Path
+    catalogue_dir: Path
     web_dist: Path
     database_url: str | None = None
     registry_schema: str | None = None
@@ -58,6 +59,7 @@ def load_settings() -> Settings:
         ollama_num_ctx=int(os.environ.get("DAYBREAK_OLLAMA_NUM_CTX", "65536")),
         ollama_think=os.environ.get("DAYBREAK_OLLAMA_THINK", "0") == "1",
         skills_dir=BACKEND_ROOT / "skills",
+        catalogue_dir=BACKEND_ROOT / "catalogue",
         web_dist=BACKEND_ROOT.parent / "web" / "dist",
         # Postgres for the LangGraph checkpointer and store; unset falls back to SQLite files in data_dir.
         database_url=os.environ.get("DAYBREAK_DATABASE_URL") or None,

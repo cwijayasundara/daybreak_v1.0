@@ -1,0 +1,7 @@
+name: Weekly report
+icon: "🗒️"
+description: A printable one-page report on last week, with people context.
+servers: {enterprise-data: [list_datasets, describe_dataset, query_dataset, whoami], people-directory: [list_people, get_person]}
+skills: [report-layout, charts]
+prompt: exec-brief
+spec_hints: "One printable page: headline, a few sections, period labels and an as-of time."

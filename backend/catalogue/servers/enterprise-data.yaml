@@ -1,0 +1,10 @@
+name: Enterprise data
+description: Company datasets, queried as the viewer so row-level access applies.
+icon: "🗄️"
+module: enterprise
+requires: []
+tools:
+  - {name: whoami, readonly: true, runtime: true, description: "Who the current user is: name, title, groups and regions."}
+  - {name: list_datasets, readonly: true, runtime: true, description: "List the datasets the user may query."}
+  - {name: describe_dataset, readonly: true, runtime: true, description: "Columns, types and sample values of one dataset."}
+  - {name: query_dataset, readonly: true, runtime: true, description: "Filter, group and aggregate rows of one dataset."}

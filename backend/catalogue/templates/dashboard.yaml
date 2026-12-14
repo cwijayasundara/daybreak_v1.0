@@ -1,0 +1,7 @@
+name: Dashboard
+icon: "📊"
+description: Live numbers and charts on company data.
+servers: {enterprise-data: [list_datasets, describe_dataset, query_dataset, whoami]}
+skills: [charts, tables-and-filters]
+prompt: exec-brief
+spec_hints: "Lead with 3-5 headline numbers, then one chart per question."

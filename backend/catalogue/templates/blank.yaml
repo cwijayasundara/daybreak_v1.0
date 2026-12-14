@@ -1,0 +1,7 @@
+name: Blank
+icon: "📄"
+description: Start from nothing and pick parts yourself.
+servers: {}
+skills: []
+prompt: plain
+spec_hints: ""

@@ -1,6 +1,7 @@
 ---
 name: data-access
 description: How to find and query enterprise data safely as the app owner, and how viewers' permissions apply.
+requires_server: enterprise-data
 ---
 
 # Enterprise data

@@ -1,0 +1,8 @@
+name: People directory
+description: Who is on which team and in which region. No email addresses.
+icon: "👥"
+module: people
+requires: []
+tools:
+  - {name: list_people, readonly: true, runtime: true, description: "List people, optionally by team or region."}
+  - {name: get_person, readonly: true, runtime: true, description: "Name, title, team and region of one person."}

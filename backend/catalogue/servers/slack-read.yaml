@@ -1,0 +1,8 @@
+name: Slack (read only)
+description: Read recent messages from channels the viewer belongs to.
+icon: "💬"
+module: slack
+requires: [slack_bot_token]
+tools:
+  - {name: list_my_channels, readonly: true, runtime: true, description: "Channels the viewer is a member of."}
+  - {name: channel_history, readonly: true, runtime: true, description: "Recent messages in one channel (limit 50 at most)."}

@@ -1,0 +1,7 @@
+name: Lookup
+icon: "🔎"
+description: Search and filter records and people.
+servers: {enterprise-data: [list_datasets, describe_dataset, query_dataset, whoami], people-directory: [list_people, get_person]}
+skills: [tables-and-filters]
+prompt: plain
+spec_hints: "A search box and filters above a sortable table, with a clear empty state."

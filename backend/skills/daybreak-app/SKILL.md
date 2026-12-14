@@ -1,6 +1,7 @@
 ---
 name: daybreak-app
 description: How to build, stage and fix an app on this platform. Read before writing any app code.
+locked: true
 ---
 
 # Building a platform app
