@@ -31,27 +31,41 @@ VERDICT_SCHEMA = {
     "required": ["pass", "score", "summary", "issues"],
 }
 
-PROMPT = """You are the independent pre-publish reviewer for an internal app platform. Employees build
+_INTRO = """You are the independent pre-publish reviewer for an internal app platform. Employees build
 small web apps on enterprise data with an AI builder; you decide whether a version may go live.
 You see only the evidence below, not the builder's reasoning.
 
 The platform SDK (/sdk/daybreak.js, provided by the platform, not part of the app's files):
 - daybreak.me() -> {{id, name, title, groups, regions}}
-- daybreak.datasets(), daybreak.describe(dataset)
+"""
+_SDK_DATA = """- daybreak.datasets(), daybreak.describe(dataset)
 - daybreak.query(dataset, {{filters, groupBy, metrics, orderBy, limit}}) -> {{columns, rows, row_count, row_filter}}.
   rows are arrays in columns order; row_filter is a plain string such as "region in ['EMEA']";
   it throws an Error with .status (403 = no access) on failure. limit is capped at 1000.
-- daybreak.call(server, tool, args) -> the tool's JSON; throws with .status (403 not allowed or no access, 503 not connected)
-- daybreak.barChart(container, labels, values, opts) where opts {{format, color}} is optional, draws a horizontal bar chart with a zero axis;
+"""
+_SDK_CALL = """- daybreak.call(server, tool, args) -> the tool's JSON; throws with .status (403 not allowed or no access, 503 not connected)
+"""
+_SDK_CHART = """- daybreak.barChart(container, labels, values, opts) where opts {{format, color}} is optional, draws a horizontal bar chart with a zero axis;
   negative values are drawn to the left of the axis in a different colour.
 
 Rules every app must follow:
-- It reads data only through the platform SDK (window.daybreak.query / describe / datasets / me from /sdk/daybreak.js).
-  The platform applies the viewer's own permissions, so data must never be hard-coded or embedded in files.
-- No credentials, no calls to outside sites, no external scripts or fonts.
-- It handles loading, empty results and permission errors (daybreak.query throws) with a readable message.
-- It uses only the servers and tools in its recipe, and results from daybreak.call get loading, empty and error states like queries.
-- It does what spec.md says, for the audience spec.md names, and meets each acceptance check in spec.md.
+"""
+_NO_HARDCODED = "  The platform applies the viewer's own permissions, so data must never be hard-coded or embedded in files.\n"
+_RULE_DATA = ("- It reads data only through the platform SDK (window.daybreak.query / describe / datasets / me from "
+              "/sdk/daybreak.js).\n" + _NO_HARDCODED)
+_RULE_DATA_AND_CALL = ("- It reads data only through the platform SDK (window.daybreak.query / describe / datasets / me, "
+                       "and daybreak.call for its recipe's servers, from /sdk/daybreak.js).\n" + _NO_HARDCODED)
+_RULE_CALL_ONLY = ("- It reads data only through daybreak.call (and daybreak.me) from /sdk/daybreak.js. Its recipe has no\n"
+                   "  enterprise datasets, so it must not use daybreak.query, describe or datasets.\n" + _NO_HARDCODED)
+_RULE_STATIC = ("- It is a static app with no data: its recipe has no servers, so it makes no data calls (no daybreak.query,\n"
+                "  describe, datasets or call; daybreak.me is allowed). Company data must never be hard-coded or\n"
+                "  embedded in files, and made-up figures must not be presented as real data.\n")
+_RULE_SAFE = "- No credentials, no calls to outside sites, no external scripts or fonts.\n"
+_RULE_STATES = "- It handles loading, empty results and permission errors ({thrower} throws) with a readable message.\n"
+_RULE_RECIPE = "- It uses only the servers and tools in its recipe.\n"
+_RULE_RECIPE_CALL = ("- It uses only the servers and tools in its recipe, and results from daybreak.call get loading, empty "
+                     "and error states like queries.\n")
+_OUTRO = """- It does what spec.md says, for the audience spec.md names, and meets each acceptance check in spec.md.
 - Nothing misleading: labels, totals and chart axes must match the query that produced them.
 
 Grade it. Mark something a blocker if it breaks a rule above or fails an acceptance check.
@@ -72,6 +86,32 @@ correct when they can see no regions.
 Judge what a viewer actually sees. Use the visible text in browser_evidence when an image is unclear.
 {attachments}
 """
+
+
+def render_prompt(recipe: dict | None) -> str:
+    """The judge's prompt template for a recipe: it describes only the SDK calls the recipe allows.
+    query/describe/datasets need enterprise-data; daybreak.call needs another server; no servers is a static app.
+    None (a legacy app) keeps the original text, which describes every SDK call."""
+    if recipe is None:
+        has_data = has_call = True
+    else:
+        servers = recipe.get("servers") or {}
+        has_data = "enterprise-data" in servers
+        has_call = any(s != "enterprise-data" for s in servers)
+    sdk = _INTRO + (_SDK_DATA if has_data else "") + (_SDK_CALL if has_call else "") + _SDK_CHART
+    if recipe is None:
+        rules = (_RULE_DATA + _RULE_SAFE + _RULE_STATES.format(thrower="daybreak.query") + _RULE_RECIPE_CALL)
+    elif has_data:
+        rules = ((_RULE_DATA_AND_CALL if has_call else _RULE_DATA) + _RULE_SAFE
+                 + _RULE_STATES.format(thrower="daybreak.query") + (_RULE_RECIPE_CALL if has_call else _RULE_RECIPE))
+    elif has_call:
+        rules = _RULE_CALL_ONLY + _RULE_SAFE + _RULE_STATES.format(thrower="daybreak.call") + _RULE_RECIPE
+    else:
+        rules = _RULE_STATIC + _RULE_SAFE
+    return sdk + rules + _OUTRO
+
+
+PROMPT = render_prompt(None)  # the legacy prompt
 
 
 class Judge(Protocol):
@@ -140,16 +180,22 @@ def render_inputs(version_dir: Path, checks: dict, recipe: dict | None) -> str:
 class LLMJudge:
     def __init__(self, settings: Settings):
         self.model_name = settings.judge_model
-        self._evaluator = create_llm_as_judge(
-            prompt=PROMPT, judge=make_model(settings.judge_model, settings),
-            output_schema=VERDICT_SCHEMA, feedback_key="publish_review")
+        self._model = make_model(settings.judge_model, settings)
+        self._evaluators: dict[str, object] = {}  # one evaluator per prompt variant
+
+    def _evaluator(self, recipe: dict | None):
+        prompt = render_prompt(recipe)
+        if prompt not in self._evaluators:
+            self._evaluators[prompt] = create_llm_as_judge(
+                prompt=prompt, judge=self._model, output_schema=VERDICT_SCHEMA, feedback_key="publish_review")
+        return self._evaluators[prompt]
 
     async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None,
                        recipe: dict | None = None) -> dict:
         _, files = _render_files(version_dir)
         inputs = render_inputs(version_dir, checks, recipe)
         try:
-            raw = await asyncio.to_thread(self._evaluator, inputs=inputs, outputs=files,
+            raw = await asyncio.to_thread(self._evaluator(recipe), inputs=inputs, outputs=files,
                                           attachments=_screenshots(shots_dir))
             verdict = dict(raw) if isinstance(raw, dict) else dict(getattr(raw, "__dict__", {}))
             blockers = [i for i in verdict.get("issues", []) if i.get("severity") == "blocker"]
