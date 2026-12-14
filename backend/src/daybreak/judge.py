@@ -41,6 +41,7 @@ The platform SDK (/sdk/daybreak.js, provided by the platform, not part of the ap
 - daybreak.query(dataset, {{filters, groupBy, metrics, orderBy, limit}}) -> {{columns, rows, row_count, row_filter}}.
   rows are arrays in columns order; row_filter is a plain string such as "region in ['EMEA']";
   it throws an Error with .status (403 = no access) on failure. limit is capped at 1000.
+- daybreak.call(server, tool, args) -> the tool's JSON; throws with .status (403 not allowed or no access, 503 not connected)
 - daybreak.barChart(container, labels, values, opts) where opts {{format, color}} is optional, draws a horizontal bar chart with a zero axis;
   negative values are drawn to the left of the axis in a different colour.
 
@@ -49,6 +50,7 @@ Rules every app must follow:
   The platform applies the viewer's own permissions, so data must never be hard-coded or embedded in files.
 - No credentials, no calls to outside sites, no external scripts or fonts.
 - It handles loading, empty results and permission errors (daybreak.query throws) with a readable message.
+- It uses only the servers and tools in its recipe, and results from daybreak.call get loading, empty and error states like queries.
 - It does what spec.md says, for the audience spec.md names, and meets each acceptance check in spec.md.
 - Nothing misleading: labels, totals and chart axes must match the query that produced them.
 
@@ -73,7 +75,8 @@ Judge what a viewer actually sees. Use the visible text in browser_evidence when
 
 
 class Judge(Protocol):
-    async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None) -> dict: ...
+    async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None,
+                       recipe: dict | None = None) -> dict: ...
 
 
 def _browser_evidence(checks: dict) -> str:
@@ -118,6 +121,22 @@ def _render_files(version_dir: Path) -> tuple[str, str]:
     return spec, "\n".join(parts) or "(no files)"
 
 
+def _render_recipe(recipe: dict | None) -> str:
+    if not recipe:
+        return "legacy"
+    servers = "; ".join(f"{s}: {', '.join(tools) or '(no tools)'}" for s, tools in (recipe.get("servers") or {}).items())
+    return (f"servers: {servers or 'none'}\nskills: {', '.join(recipe.get('skills') or []) or 'none'}\n"
+            f"prompt: {recipe.get('prompt') or 'plain'}")
+
+
+def render_inputs(version_dir: Path, checks: dict, recipe: dict | None) -> str:
+    spec, _ = _render_files(version_dir)
+    summary = {k: v for k, v in checks.items() if k != "browser"}
+    return (f"<spec>\n{spec}\n</spec>\n<recipe>\n{_render_recipe(recipe)}\n</recipe>\n"
+            f"<platform_checks>\n{summary}\n</platform_checks>\n"
+            f"<browser_evidence>\n{_browser_evidence(checks)}\n</browser_evidence>")
+
+
 class LLMJudge:
     def __init__(self, settings: Settings):
         self.model_name = settings.judge_model
@@ -125,11 +144,10 @@ class LLMJudge:
             prompt=PROMPT, judge=make_model(settings.judge_model, settings),
             output_schema=VERDICT_SCHEMA, feedback_key="publish_review")
 
-    async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None) -> dict:
-        spec, files = _render_files(version_dir)
-        summary = {k: v for k, v in checks.items() if k != "browser"}
-        inputs = (f"<spec>\n{spec}\n</spec>\n<platform_checks>\n{summary}\n</platform_checks>\n"
-                  f"<browser_evidence>\n{_browser_evidence(checks)}\n</browser_evidence>")
+    async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None,
+                       recipe: dict | None = None) -> dict:
+        _, files = _render_files(version_dir)
+        inputs = render_inputs(version_dir, checks, recipe)
         try:
             raw = await asyncio.to_thread(self._evaluator, inputs=inputs, outputs=files,
                                           attachments=_screenshots(shots_dir))

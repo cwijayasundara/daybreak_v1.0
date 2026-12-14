@@ -35,7 +35,7 @@ class FakeJudge:
         self.passed = passed
         self.calls = 0
 
-    async def evaluate(self, version_dir, checks, shots_dir=None):
+    async def evaluate(self, version_dir, checks, shots_dir=None, recipe=None):
         self.calls += 1
         return {"pass": self.passed, "score": 0.9 if self.passed else 0.3, "summary": "fake", "issues": []}
 

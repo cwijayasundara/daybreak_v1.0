@@ -122,3 +122,71 @@ def test_checks_catch_unsafe_apps(tmp_path):
     messages = " ".join(i["message"] for i in res["issues"])
     assert not res["passed"]
     assert "credential" in messages and "another site" in messages and "outside URL" in messages and "syntax" in messages
+
+
+def _app_dir(tmp_path, js):
+    d = tmp_path / "app"
+    d.mkdir()
+    for name, text in {**GOOD_APP, "app.js": js}.items():
+        (d / name).write_text(text)
+    return d
+
+
+def _recipe(servers):
+    return {"template": "t", "servers": servers, "skills": ["daybreak-app"], "prompt": "plain", "hashes": {}}
+
+
+def test_checks_flag_calls_outside_recipe(tmp_path, cat):
+    d = _app_dir(tmp_path, "daybreak.call('people-directory', 'get_person', {}); daybreak.call('slack-read', 'x', {});")
+    res = run_checks(d, _recipe({"people-directory": ["list_people"]}), cat)
+    msgs = [i["message"] for i in res["issues"] if i["severity"] == "error"]
+    assert not res["passed"]
+    assert "calls people-directory.get_person, which is not in this app's recipe" in msgs
+    assert "calls slack-read.x, which is not in this app's recipe" in msgs
+
+
+def test_checks_pass_a_call_inside_recipe(tmp_path, cat):
+    d = _app_dir(tmp_path, "daybreak.call('people-directory', 'list_people', {});")
+    assert run_checks(d, _recipe({"people-directory": ["list_people"]}), cat)["passed"]
+
+
+def test_checks_warn_on_dynamic_call(tmp_path, cat):
+    d = _app_dir(tmp_path, "const s='people-directory'; daybreak.call(s, 'list_people', {}); daybreak.call('people-directory', t, {});")
+    res = run_checks(d, _recipe({"people-directory": ["list_people"]}), cat)
+    warns = [i for i in res["issues"] if i["severity"] == "warning" and "can't verify" in i["message"]]
+    assert len(warns) == 2
+    assert res["passed"]
+
+
+def test_checks_flag_query_without_enterprise_data(tmp_path, cat):
+    d = _app_dir(tmp_path, "daybreak.query('x', {}); daybreak.describe('x'); daybreak.datasets();")
+    res = run_checks(d, _recipe({"people-directory": ["list_people"]}), cat)
+    errs = " ".join(i["message"] for i in res["issues"] if i["severity"] == "error")
+    assert not res["passed"]
+    for tool in ("query_dataset", "describe_dataset", "list_datasets"):
+        assert tool in errs
+    full = _recipe({"enterprise-data": ["query_dataset", "describe_dataset", "list_datasets"]})
+    assert run_checks(d, full, cat)["passed"]
+
+
+def test_legacy_checks_unchanged(tmp_path):
+    d = _app_dir(tmp_path, GOOD_APP["app.js"] + "daybreak.call('anything', 'goes', {});")
+    assert run_checks(d)["passed"]
+
+
+async def test_stage_passes_recipe_to_checks_and_judge(store, cat):
+    app = store.create_app("alice", "Recipe stage")
+    write_app(store, app["id"])
+    seen = {}
+
+    class Spy(FakeJudge):
+        async def evaluate(self, version_dir, checks, shots_dir=None, recipe=None):
+            seen["recipe"] = recipe
+            return await super().evaluate(version_dir, checks, shots_dir)
+
+    r = _recipe({"people-directory": ["list_people"]})
+    res = await stage(store, Spy(), app["id"], 1, "v", recipe=r, catalogue=cat)
+    assert not res["checks"]["passed"] and "recipe" not in seen   # GOOD_APP queries without enterprise-data
+    ok = _recipe({"enterprise-data": ["query_dataset"]})
+    await stage(store, Spy(), app["id"], 2, "v", recipe=ok, catalogue=cat)
+    assert seen["recipe"] == ok

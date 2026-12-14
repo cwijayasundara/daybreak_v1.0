@@ -4,6 +4,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from daybreak.catalogue import Catalogue
+from daybreak.recipe import Recipe, runtime_allows
+
 MAX_BYTES = 2_000_000
 MAX_FILES = 60
 TEXT_SUFFIXES = {".html", ".js", ".css", ".md", ".json", ".svg", ".txt"}
@@ -11,9 +14,33 @@ SECRET = re.compile(r"(sk-[A-Za-z0-9]{16,}|api[_-]?key\s*[:=]\s*['\"][^'\"]{8,}|
 EXTERNAL_ASSET = re.compile(r"<(script|link|img|iframe)[^>]+(src|href)\s*=\s*['\"](https?:)?//", re.I)
 EXTERNAL_FETCH = re.compile(r"(fetch|XMLHttpRequest|WebSocket|EventSource)\s*\(\s*['\"`](https?:|wss?:)?//", re.I)
 
+CALL_START = re.compile(r"daybreak\.call\(")
+CALL = re.compile(r"daybreak\.call\(\s*(['\"`])([^'\"`]+)\1\s*,\s*(['\"`])([^'\"`]+)\3")
+DATA_CALL = re.compile(r"daybreak\.(query|describe|datasets)\(")
+_DATA_TOOL = {"query": "query_dataset", "describe": "describe_dataset", "datasets": "list_datasets"}
 
-def run_checks(version_dir: Path) -> dict:
+
+def _check_recipe_use(text: str, recipe: Recipe, catalogue: Catalogue | None, name: str, issue) -> None:
+    literal = {m.start() for m in CALL.finditer(text)}
+    for m in CALL_START.finditer(text):
+        if m.start() not in literal:
+            issue("warning", "daybreak.call has a non-literal server or tool, so the reviewer can't verify this call", name)
+    for m in CALL.finditer(text):
+        server, tool = m.group(2), m.group(4)
+        problem = f"calls {server}.{tool}, which is not in this app's recipe"
+        if tool not in recipe.servers.get(server, ()):
+            issue("error", problem, name)
+        elif catalogue is not None and (why := runtime_allows(catalogue, recipe, server, tool)):
+            issue("error", f"calls {why}", name)
+    data_tools = recipe.servers.get("enterprise-data", ())
+    for fn in sorted({m.group(1) for m in DATA_CALL.finditer(text)}):
+        if _DATA_TOOL[fn] not in data_tools:
+            issue("error", f"uses daybreak.{fn}() but this app's recipe has no enterprise-data {_DATA_TOOL[fn]} tool", name)
+
+
+def run_checks(version_dir: Path, recipe: dict | None = None, catalogue: Catalogue | None = None) -> dict:
     issues: list[dict] = []
+    parsed = Recipe.from_json(recipe) if recipe is not None else None
 
     def issue(severity: str, message: str, file: str | None = None) -> None:
         issues.append({"severity": severity, "message": message, "file": file})
@@ -41,6 +68,8 @@ def run_checks(version_dir: Path) -> dict:
                 issue("error", "loads an asset from another site; apps must be self-contained", name)
             if EXTERNAL_FETCH.search(text):
                 issue("error", "calls an outside URL; read data only through /sdk/daybreak.js", name)
+            if parsed is not None:
+                _check_recipe_use(text, parsed, catalogue, name, issue)
         if path.suffix == ".html" and "/sdk/daybreak.js" not in text and name == "index.html":
             issue("warning", "index.html does not load /sdk/daybreak.js, so the app cannot read data", name)
 
