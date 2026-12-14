@@ -37,6 +37,39 @@ async def test_external_client_stages_an_app_for_the_web_publish_flow(registry_s
         store.db.close()
 
 
+async def test_staging_freezes_the_recipe_captured_when_the_run_starts(settings, monkeypatch):
+    from daybreak import app_mcp
+
+    settings = replace(settings, browser_check="off")
+    platform = Platform(settings, judge=FakeJudge())
+    store = platform.store
+    start = {"template": "blank", "servers": {}, "skills": ["daybreak-app"], "prompt": "plain", "hashes": {}}
+    later = {**start, "skills": ["daybreak-app", "charts"]}
+    seen = {}
+
+    async def fake_stage(store_, judge, app_id, slot, note, browser=None, src=None, recipe=None, catalogue=None):
+        seen["recipe"] = recipe
+        return {"version": 1}
+
+    real_tmp = app_mcp.tempfile.TemporaryDirectory
+
+    def edited_mid_run(*a, **kw):  # the loadout changes while the files are written
+        store.set_draft_recipe(app_id, later, "alice")
+        return real_tmp(*a, **kw)
+
+    monkeypatch.setattr(app_mcp, "stage", fake_stage)
+    monkeypatch.setattr(app_mcp.tempfile, "TemporaryDirectory", edited_mid_run)
+    try:
+        app_id = store.create_app("alice", "Frozen", recipe=start)["id"]
+        mcp = create_mcp(platform, "alice")
+        async with create_connected_server_and_client_session(mcp._mcp_server) as session:
+            result = await session.call_tool("stage_preview", {"app_id": app_id, "files": GOOD_APP})
+            assert not result.isError
+        assert seen["recipe"] == start
+    finally:
+        store.db.close()
+
+
 async def test_staging_enforces_ownership_paths_and_build_lease(settings):
     settings = replace(settings, browser_check="off")
     judge = FakeJudge()

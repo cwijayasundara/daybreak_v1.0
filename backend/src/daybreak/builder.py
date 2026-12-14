@@ -124,7 +124,10 @@ def _copy_skills(workspace: Path, recipe: Recipe, catalogue: Catalogue) -> Path:
 
 def stage_preview_tool(app: dict, store: AppStore, judge: Judge | None, browser: BrowserChecker | None,
                        workspace: Path | None, catalogue: Catalogue):
+    """app is the app as read when the run started: its recipe is the one the builder was assembled from, so that
+    is the recipe every version of this run freezes, even if the loadout is edited mid-run (NULL stays legacy)."""
     app_id = app["id"]
+    run_recipe = app["recipe"]
 
     @tool
     async def stage_preview(note: str, slot: int = 1) -> str:
@@ -135,7 +138,7 @@ def stage_preview_tool(app: dict, store: AppStore, judge: Judge | None, browser:
             return json.dumps({"error": "staging is not available in this session"})
         store.commit_workspace(app_id, workspace)  # save the draft first, so it survives whatever happens next
         result = await stage(store, judge, app_id, slot, note, browser, workspace,
-                             recipe=store.draft_recipe(app_id), catalogue=catalogue)  # NULL stays legacy
+                             recipe=run_recipe, catalogue=catalogue)
         return json.dumps(result)
 
     return stage_preview

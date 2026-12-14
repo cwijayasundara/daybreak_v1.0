@@ -61,6 +61,7 @@ def create_mcp(platform: Platform, acting_user: str) -> FastMCP:
         holder = f"mcp:{uuid.uuid4().hex}"
         if not store.acquire_run(app_id, holder):
             raise Blocked("a build is already running for this app")
+        recipe = store.draft_recipe(app_id)  # frozen when the run starts; NULL stays legacy
 
         async def renew_lease() -> None:
             while True:
@@ -76,7 +77,7 @@ def create_mcp(platform: Platform, acting_user: str) -> FastMCP:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(data)
                 result = await stage(store, platform.judge, app_id, slot, note, platform.browser, workspace,
-                                     recipe=store.draft_recipe(app_id), catalogue=platform.catalogue)
+                                     recipe=recipe, catalogue=platform.catalogue)
             store.audit(user, app_id, "mcp_stage", {"slot": slot, "version": result["version"]})
             return result
         finally:

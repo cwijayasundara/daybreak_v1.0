@@ -14,6 +14,7 @@ from daybreak.server import Platform, create_app
 
 RULES = "You are the builder on an internal app platform"
 BLANK_CHARTS = {"template": "blank", "servers": {}, "skills": ["charts"], "prompt": "plain"}
+PEOPLE_ONLY = {"template": "blank", "servers": {"people-directory": ["list_people"]}, "skills": [], "prompt": "plain"}
 
 
 def recipe(cat, settings, raw) -> Recipe:
@@ -136,6 +137,8 @@ async def test_stage_preview_freezes_draft_recipe(store, cat, offline, tmp_path,
         ws = tmp_path / app["id"]
         ws.mkdir()
         tool = builder.stage_preview_tool(app, store, FakeJudge(), None, ws, cat)
+        # the loadout changes mid-run: the version still gets the recipe the builder was started with
+        store.set_draft_recipe(app["id"], recipe(cat, offline, PEOPLE_ONLY).to_json(), "alice")
         await tool.ainvoke({"note": "v"})
         assert seen == {"recipe": expected, "catalogue": cat}
 

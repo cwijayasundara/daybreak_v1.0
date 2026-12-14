@@ -276,6 +276,8 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     def put_recipe(request: Request, body: dict = Body(...), app: dict = Depends(owned_app),
                    user: dict = Depends(current_user)):
         p = P(request)
+        if p.store.run_active(app["id"]):
+            raise HTTPException(409, "the builder is working on this app")
         save_recipe(p, app, body, user)
         return recipe_view(p, p.store.get_app(app["id"]))
 

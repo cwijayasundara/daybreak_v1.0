@@ -113,6 +113,17 @@ def test_put_recipe_keeps_existing_stale_part(client_for, platform, monkeypatch)
     assert client_for("bob").put(f"/api/apps/{app['id']}/recipe", json=rec).status_code == 403
 
 
+def test_put_recipe_refused_while_the_builder_runs(client_for, platform):
+    alice = client_for("alice")
+    app = alice.post("/api/apps", json={"name": "Busy", "recipe": BLANK}).json()
+    assert platform.store.acquire_run(app["id"], "builder")
+    r = alice.put(f"/api/apps/{app['id']}/recipe", json=PEOPLE)
+    assert r.status_code == 409 and r.json()["detail"] == "the builder is working on this app"
+    assert platform.store.draft_recipe(app["id"])["servers"] == {}
+    platform.store.release_run(app["id"], "builder")
+    assert alice.put(f"/api/apps/{app['id']}/recipe", json=PEOPLE).status_code == 200
+
+
 def test_accept_suggestion_merges_into_draft(client_for, platform):
     alice = client_for("alice")
     app = alice.post("/api/apps", json={"name": "Blank", "template": "blank"}).json()
