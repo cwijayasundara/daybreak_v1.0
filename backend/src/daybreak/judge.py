@@ -1,0 +1,142 @@
+"""The independent pre-publish judge (gpt-6.1-terra by default).
+
+It sees only the evidence: the spec, the app's files and the platform check results,
+never the builder's conversation. Errors fail closed.
+"""
+import asyncio
+import base64
+from pathlib import Path
+from typing import Protocol
+
+from openevals.llm import create_llm_as_judge
+
+from daybreak.config import Settings
+from daybreak.models import make_model
+
+PASS_SCORE = 0.7
+MAX_FILE_CHARS = 20_000
+
+VERDICT_SCHEMA = {
+    "title": "verdict",
+    "description": "Pre-publish review of an internal app.",
+    "type": "object",
+    "properties": {
+        "pass": {"type": "boolean", "description": "true only if there are no blocker issues and score >= 0.7"},
+        "score": {"type": "number", "description": "0 to 1"},
+        "summary": {"type": "string", "description": "two sentences a non-engineer can read"},
+        "issues": {"type": "array", "items": {"type": "object", "properties": {
+            "severity": {"type": "string", "enum": ["blocker", "major", "minor"]},
+            "message": {"type": "string"}}, "required": ["severity", "message"]}},
+    },
+    "required": ["pass", "score", "summary", "issues"],
+}
+
+PROMPT = """You are the independent pre-publish reviewer for an internal app platform. Employees build
+small web apps on enterprise data with an AI builder; you decide whether a version may go live.
+You see only the evidence below, not the builder's reasoning.
+
+The platform SDK (/sdk/daybreak.js, provided by the platform, not part of the app's files):
+- daybreak.me() -> {{id, name, title, groups, regions}}
+- daybreak.datasets(), daybreak.describe(dataset)
+- daybreak.query(dataset, {{filters, groupBy, metrics, orderBy, limit}}) -> {{columns, rows, row_count, row_filter}}.
+  rows are arrays in columns order; row_filter is a plain string such as "region in ['EMEA']";
+  it throws an Error with .status (403 = no access) on failure. limit is capped at 1000.
+- daybreak.barChart(container, labels, values, opts) where opts {{format, color}} is optional, draws a horizontal bar chart with a zero axis;
+  negative values are drawn to the left of the axis in a different colour.
+
+Rules every app must follow:
+- It reads data only through the platform SDK (window.daybreak.query / describe / datasets / me from /sdk/daybreak.js).
+  The platform applies the viewer's own permissions, so data must never be hard-coded or embedded in files.
+- No credentials, no calls to outside sites, no external scripts or fonts.
+- It handles loading, empty results and permission errors (daybreak.query throws) with a readable message.
+- It does what spec.md says, for the audience spec.md names, and meets each acceptance check in spec.md.
+- Nothing misleading: labels, totals and chart axes must match the query that produced them.
+
+Grade it. Mark something a blocker if it breaks a rule above or fails an acceptance check.
+pass is true only if there are no blockers and score >= 0.7.
+
+<spec_and_checks>
+{inputs}
+</spec_and_checks>
+
+<app_files>
+{outputs}
+</app_files>
+
+Screenshots from the headless browser check follow: as the owner, as a viewer with the owner's groups but
+fewer regions (one region, or none, so results may be partial or empty), and with all data access denied.
+For the restricted viewer, totals and lists must change to match their access; an informative empty state is
+correct when they can see no regions.
+Judge what a viewer actually sees. Use the visible text in browser_evidence when an image is unclear.
+{attachments}
+"""
+
+
+class Judge(Protocol):
+    async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None) -> dict: ...
+
+
+def _browser_evidence(checks: dict) -> str:
+    b = checks.get("browser")
+    if not b or not b.get("ran"):
+        return "(browser check did not run)"
+    parts = []
+    restricted = b.get("restricted_viewer", {})
+    for run, label in (("owner", "as the owner"),
+                       ("restricted", f"as a viewer limited to regions {restricted.get('regions')}"),
+                       ("denied", "with all data access denied (403)")):
+        if run not in b:
+            continue
+        r = b[run]
+        calls = ", ".join(f"{c['path']} -> {c['status']}" for c in r["data_calls"][:12]) or "none"
+        parts.append(f'<run name="{run}" description="{label}">\n'
+                     f"data calls: {calls}\nuncaught errors: {r['page_errors'][:3] or 'none'}\n"
+                     f"visible text:\n{r['visible_text'][:2000]}\n</run>")
+    return "\n".join(parts)
+
+
+def _screenshots(shots_dir: Path | None) -> list:
+    out = []
+    for name in ("owner.png", "restricted.png", "denied.png"):
+        p = shots_dir / name if shots_dir else None
+        if p and p.exists():
+            data = base64.b64encode(p.read_bytes()).decode()
+            out.append({"mime_type": "image/png", "data": f"data:image/png;base64,{data}"})
+    return out or [{"type": "text", "text": "(no screenshots)"}]
+
+
+def _render_files(version_dir: Path) -> tuple[str, str]:
+    spec_path = version_dir / "spec.md"
+    spec = spec_path.read_text(errors="replace") if spec_path.exists() else "(no spec.md)"
+    parts = []
+    for p in sorted(version_dir.rglob("*")):
+        if p.is_file() and p.name != "spec.md" and p.suffix in {".html", ".js", ".css", ".json", ".svg", ".md"}:
+            text = p.read_text(errors="replace")
+            if len(text) > MAX_FILE_CHARS:
+                text = text[:MAX_FILE_CHARS] + "\n... (truncated)"
+            parts.append(f'<file path="{p.relative_to(version_dir)}">\n{text}\n</file>')
+    return spec, "\n".join(parts) or "(no files)"
+
+
+class LLMJudge:
+    def __init__(self, settings: Settings):
+        self.model_name = settings.judge_model
+        self._evaluator = create_llm_as_judge(
+            prompt=PROMPT, judge=make_model(settings.judge_model, settings),
+            output_schema=VERDICT_SCHEMA, feedback_key="publish_review")
+
+    async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None) -> dict:
+        spec, files = _render_files(version_dir)
+        summary = {k: v for k, v in checks.items() if k != "browser"}
+        inputs = (f"<spec>\n{spec}\n</spec>\n<platform_checks>\n{summary}\n</platform_checks>\n"
+                  f"<browser_evidence>\n{_browser_evidence(checks)}\n</browser_evidence>")
+        try:
+            raw = await asyncio.to_thread(self._evaluator, inputs=inputs, outputs=files,
+                                          attachments=_screenshots(shots_dir))
+            verdict = dict(raw) if isinstance(raw, dict) else dict(getattr(raw, "__dict__", {}))
+            blockers = [i for i in verdict.get("issues", []) if i.get("severity") == "blocker"]
+            verdict["pass"] = bool(verdict.get("pass")) and not blockers and float(verdict.get("score", 0)) >= PASS_SCORE
+        except Exception as e:  # fail closed: an unreviewed version cannot go live
+            verdict = {"pass": False, "score": 0.0, "summary": f"Review could not run: {e}", "issues": []}
+        verdict["judge_model"] = self.model_name
+        return verdict

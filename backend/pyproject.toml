@@ -1,0 +1,40 @@
+[project]
+name = "daybreak"
+version = "0.1.0"
+description = "Daybreak: Deep Agents builder, judged publishing and per-viewer data access for internal apps"
+requires-python = ">=3.13"
+dependencies = [
+    "aiosqlite>=0.22.1",
+    "boto3>=1.44.23",
+    "cryptography>=51.0.1",
+    "deepagents>=0.7.49,<0.8",
+    "fastapi>=0.168.0",
+    "httpx>=0.29.0",
+    "langchain-mcp-adapters>=0.3.2",
+    "langchain-ollama>=1.2.0",
+    "langchain-openai>=1.8.8",
+    "langgraph-checkpoint-postgres>=3.3.0",
+    "langgraph-checkpoint-sqlite>=3.2.0",
+    "mcp>=1.30.0",
+    "openevals>=0.2.6",
+    "playwright>=1.66.0",
+    "psycopg[binary,pool]>=3.3.10",
+    "python-dotenv>=1.2.4",
+    "uvicorn[standard]>=0.56.0",
+]
+
+[project.scripts]
+daybreak = "daybreak.server:main"
+daybreak-mcp = "daybreak.mcp_server:main"
+daybreak-migrate = "daybreak.migrate:main"
+daybreak-secret-key = "daybreak.secret_keys:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+]
