@@ -1,7 +1,11 @@
+import dataclasses
+
 import pytest
 
 from conftest import GOOD_APP, FakeJudge, write_app
 from daybreak.browser_check import BrowserChecker
+from daybreak.recipe import Recipe, legacy_recipe
+from daybreak.runtime_calls import RuntimeCaller
 from daybreak.staging import stage
 
 PAGE = '<!doctype html><html><body>{body}<script src="/sdk/daybreak.js"></script><script src="app.js"></script></body></html>'
@@ -128,3 +132,58 @@ async def test_missing_browser_fails_closed_when_required(store, data, monkeypat
     required = await BrowserChecker(data, required=True).run(tmp, "alice", tmp)
     optional = await BrowserChecker(data, required=False).run(tmp, "alice", tmp)
     assert required["issues"][0]["severity"] == "error" and optional["issues"][0]["severity"] == "warning"
+
+
+def recipe_of(**servers):
+    return Recipe("t", {k: tuple(v) for k, v in servers.items()}, ("daybreak-app",), "plain", {})
+
+
+@pytest.fixture
+def checker_with_recipe(settings, data, cat, monkeypatch):
+    import httpx
+
+    def no_network(*a, **k):
+        raise AssertionError("real Slack was called")
+
+    monkeypatch.setattr(httpx, "get", no_network)
+    s = dataclasses.replace(settings, slack_bot_token="xoxb-test")
+    return BrowserChecker(data, required=True, caller=RuntimeCaller(cat, s, data), catalogue=cat)
+
+
+SLACK_JS = ("async function main() { const out = document.getElementById('out');"
+            " try { const r = await daybreak.call('slack-read', 'list_my_channels', {});"
+            " out.textContent = 'Channels: ' + r.map(c => '#' + c.name).join(', ');"
+            " } catch (e) { out.textContent = 'Could not load channels: ' + e.message; } } main();")
+
+
+async def test_slack_app_uses_fixtures_in_all_passes(tmp_path, checker_with_recipe):
+    r = await checker_with_recipe.run(make(tmp_path, SLACK_JS), "alice", tmp_path / "shots",
+                                      recipe=recipe_of(**{"slack-read": ["list_my_channels"]}))
+    assert messages(r) == []
+    assert "#support-escalations" in r["owner"]["visible_text"]
+    assert "#support-escalations" not in r["restricted"]["visible_text"] and "#sales-wins" in r["restricted"]["visible_text"]
+    assert "Could not load channels" in r["denied"]["visible_text"]
+    assert r["owner"]["data_calls"][0]["path"] == "/api/call/slack-read/list_my_channels"
+
+
+async def test_call_outside_recipe_flagged(tmp_path, checker_with_recipe):
+    r = await checker_with_recipe.run(make(tmp_path, SLACK_JS), "alice", tmp_path / "shots",
+                                      recipe=recipe_of(**{"people-directory": ["list_people"]}))
+    assert any("outside its recipe" in m for m in messages(r))
+
+
+async def test_query_blocked_when_recipe_has_no_enterprise_data(tmp_path, checker_with_recipe):
+    js = ("daybreak.query('sales_orders', {limit: 1}).then(() => { document.getElementById('out').textContent = 'rows'; })"
+          ".catch(e => { document.getElementById('out').textContent = 'Error: ' + e.message; });")
+    r = await checker_with_recipe.run(make(tmp_path, js), "alice", tmp_path / "shots",
+                                      recipe=recipe_of(**{"slack-read": ["list_my_channels"]}))
+    assert any("outside its recipe" in m for m in messages(r))
+
+
+async def test_legacy_recipe_none_still_allows_queries(tmp_path, checker_with_recipe, cat):
+    d = tmp_path / "v"
+    d.mkdir()
+    for name, text in GOOD_APP.items():
+        (d / name).write_text(text)
+    r = await checker_with_recipe.run(d, "alice", tmp_path / "shots", recipe=legacy_recipe(cat))
+    assert messages(r) == []

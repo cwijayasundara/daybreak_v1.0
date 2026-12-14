@@ -11,7 +11,10 @@ import json
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from daybreak.catalogue import Catalogue
 from daybreak.enterprise_data import USERS, AccessDenied, BadQuery, EnterpriseData
+from daybreak.recipe import Recipe, legacy_recipe
+from daybreak.runtime_calls import RuntimeCaller, data_gate
 
 ALL_REGIONS = sorted({r for u in USERS.values() for r in u["regions"]})
 RUNS = (("owner", "as the owner"), ("restricted", "as a viewer with less access"), ("denied", "with data access denied"))
@@ -28,13 +31,42 @@ MIN_VISIBLE_CHARS = 1  # "blank" means no visible text at all
 TEXT_EXCERPT = 3_000
 
 
-def _api(data: EnterpriseData, user_id: "str | dict", deny: bool, method: str, path: str, body: str | None) -> tuple[int, dict]:
+CALL_PATH = "/api/apps/check/call"
+
+
+class _Env:
+    """What the passes share: the data layer and, for recipe-aware checks, the caller, catalogue and recipe."""
+
+    def __init__(self, data, caller=None, catalogue=None, recipe=None):
+        self.data, self.caller, self.catalogue, self.recipe = data, caller, catalogue, recipe
+
+
+async def _api(env: _Env, user_id: "str | dict", deny: bool, method: str, path: str, body: str | None) -> tuple[int, "dict | list"]:
+    data = env.data
     if path == "/api/me":
         return 200, EnterpriseData.user(user_id)
+    denied = {"detail": f"{EnterpriseData.user(user_id)['id']} has no access to this data (browser check: access-denied pass)"}
+    if path == CALL_PATH and method == "POST":
+        if deny:
+            return 403, denied
+        if env.caller is None or env.catalogue is None:
+            return 404, {"detail": "not found"}
+        try:
+            q = json.loads(body or "{}")
+            server, tool = str(q["server"]), str(q["tool"])
+        except (ValueError, KeyError, TypeError):
+            return 400, {"detail": "server and tool are required"}
+        recipe = env.recipe or legacy_recipe(env.catalogue)
+        viewer = user_id if isinstance(user_id, dict) else EnterpriseData.user(user_id)
+        return await env.caller.call(viewer, recipe, server, tool, q.get("args") or {}, fixtures=True)
     if not path.startswith("/api/data/"):
         return 404, {"detail": "not found"}
     if deny:
-        return 403, {"detail": f"{EnterpriseData.user(user_id)['id']} has no access to this data (browser check: access-denied pass)"}
+        return 403, denied
+    if env.recipe is not None and env.catalogue is not None:
+        reason = data_gate(env.catalogue, env.recipe, path)
+        if reason:
+            return 403, {"detail": reason}
     try:
         if path == "/api/data/datasets":
             return 200, data.list_datasets(user_id)
@@ -51,7 +83,7 @@ def _api(data: EnterpriseData, user_id: "str | dict", deny: bool, method: str, p
     return 404, {"detail": "not found"}
 
 
-async def _visit(browser, version_dir: Path, data: EnterpriseData, user_id: "str | dict", deny: bool, shot: Path) -> dict:
+async def _visit(browser, version_dir: Path, env: _Env, user_id: "str | dict", deny: bool, shot: Path) -> dict:
     root = version_dir.resolve()
     seen = {"console_errors": [], "page_errors": [], "external_requests": [], "data_calls": [], "load_error": None}
     context = await browser.new_context(viewport={"width": 1280, "height": 900})
@@ -71,9 +103,16 @@ async def _visit(browser, version_dir: Path, data: EnterpriseData, user_id: "str
         if path in ("/sdk/daybreak.js", "/sdk/vibe.js"):
             return await route.fulfill(path=str(SDK), content_type="text/javascript")
         if path.startswith("/api/"):
-            status, payload = _api(data, user_id, deny, req.method, path, req.post_data)
-            if path.startswith("/api/data/"):
-                seen["data_calls"].append({"path": path, "status": status,
+            status, payload = await _api(env, user_id, deny, req.method, path, req.post_data)
+            recorded = path
+            if path == CALL_PATH:
+                try:
+                    q = json.loads(req.post_data or "{}")
+                    recorded = f"/api/call/{q.get('server')}/{q.get('tool')}"
+                except (ValueError, TypeError, AttributeError):
+                    recorded = "/api/call/?/?"
+            if path.startswith("/api/data/") or path == CALL_PATH:
+                seen["data_calls"].append({"path": recorded, "status": status,
                                            "detail": payload.get("detail") if isinstance(payload, dict) else None})
             return await route.fulfill(status=status, json=payload)
         if path.startswith(APP_PREFIX):
@@ -137,6 +176,8 @@ def _issues(owner: dict, restricted: dict, denied: dict, restricted_regions: lis
         for call in runs[key]["data_calls"]:
             if call["status"] == 400:
                 add("error", f"a data query was rejected {label}: {call['detail']}")
+            elif call["status"] == 403 and "not in this app's recipe" in (call["detail"] or ""):
+                add("error", f"calls a part outside its recipe {label}: {call['detail']}")
             elif call["status"] == 403:
                 add("error", f"a data call was refused {label}, although that viewer has access: {call['detail']}")
             elif call["status"] >= 500:
@@ -160,11 +201,16 @@ def _issues(owner: dict, restricted: dict, denied: dict, restricted_regions: lis
 class BrowserChecker:
     """Runs the three passes and returns {"ran", "issues", "owner", "restricted", "denied", "restricted_viewer"}."""
 
-    def __init__(self, data: EnterpriseData, required: bool = True):
+    def __init__(self, data: EnterpriseData, required: bool = True, caller: RuntimeCaller | None = None,
+                 catalogue: Catalogue | None = None):
         self.data = data
         self.required = required
+        self.caller = caller
+        self.catalogue = catalogue
 
-    async def run(self, version_dir: Path, user_id: str, shots_dir: Path) -> dict:
+    async def run(self, version_dir: Path, user_id: str, shots_dir: Path, recipe: Recipe | None = None) -> dict:
+        """recipe None means a legacy app: all data tools, no other servers gated."""
+        env = _Env(self.data, self.caller, self.catalogue, recipe)
         try:
             from playwright.async_api import async_playwright
         except ImportError:
@@ -174,10 +220,10 @@ class BrowserChecker:
                 browser = await p.chromium.launch()
                 try:
                     viewer = EnterpriseData.restricted_viewer(user_id)
-                    owner = await _visit(browser, version_dir, self.data, user_id, False, shots_dir / "owner.png")
-                    restricted = await _visit(browser, version_dir, self.data, viewer, False,
+                    owner = await _visit(browser, version_dir, env, user_id, False, shots_dir / "owner.png")
+                    restricted = await _visit(browser, version_dir, env, viewer, False,
                                               shots_dir / "restricted.png")
-                    denied = await _visit(browser, version_dir, self.data, user_id, True, shots_dir / "denied.png")
+                    denied = await _visit(browser, version_dir, env, user_id, True, shots_dir / "denied.png")
                 finally:
                     await browser.close()
         except Exception as e:

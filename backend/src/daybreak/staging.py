@@ -7,24 +7,26 @@ from daybreak.appstore import IGNORED, AppStore
 from daybreak.browser_check import BrowserChecker
 from daybreak.checks import run_checks
 from daybreak.judge import Judge
+from daybreak.recipe import Recipe
 
 
 async def stage(store: AppStore, judge: Judge, app_id: str, slot: int, note: str,
-                browser: BrowserChecker | None = None, src: Path | None = None) -> dict:
-    """src is the folder to stage (the builder's scratch workspace); by default, the committed draft."""
+                browser: BrowserChecker | None = None, src: Path | None = None, recipe: dict | None = None) -> dict:
+    """src is the folder to stage (the builder's scratch workspace); by default, the committed draft.
+    recipe is the app's recipe as JSON; None means a legacy app."""
     if src is None:
         with store.checkout(app_id) as draft:
-            return await stage(store, judge, app_id, slot, note, browser, draft)
+            return await stage(store, judge, app_id, slot, note, browser, draft, recipe)
 
     with tempfile.TemporaryDirectory(dir=store.scratch) as tmp:
         # Check and upload one frozen copy, so the version is exactly what the gate saw.
         vdir, shots = Path(tmp) / "version", Path(tmp) / "shots"
         shutil.copytree(src, vdir, ignore=IGNORED)
-        n = store.snapshot(app_id, note, vdir)
+        n = store.snapshot(app_id, note, vdir, recipe=recipe)
         checks = run_checks(vdir)
         if checks["passed"] and browser is not None:
             owner = store.get_app(app_id)["owner"]
-            result = await browser.run(vdir, owner, shots)
+            result = await browser.run(vdir, owner, shots, recipe=Recipe.from_json(recipe) if recipe else None)
             checks["browser"] = result
             checks["issues"] += result["issues"]
             checks["passed"] = not any(i["severity"] == "error" for i in checks["issues"])

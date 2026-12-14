@@ -42,7 +42,8 @@ class Platform:
         self.catalogue = load_catalogue(settings.catalogue_dir, settings.skills_dir)
         self.caller = RuntimeCaller(self.catalogue, settings, self.data)
         self.browser = (None if settings.browser_check == "off"
-                        else BrowserChecker(self.data, required=settings.browser_check == "required"))
+                        else BrowserChecker(self.data, required=settings.browser_check == "required",
+                                       caller=self.caller, catalogue=self.catalogue))
         self._judge = judge
         self.checkpointer = checkpointer
         self.lg_store = store  # LangGraph store: per-owner builder memory
