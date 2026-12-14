@@ -404,11 +404,11 @@ class LanternStore:
         self._queue("on_message", mid)
         return mid
 
-    def _queue(self, hook: str, ref_id: int) -> None:
+    def _queue(self, hook: str, ref_id: int, **kwargs) -> None:
         """Email/Slack copies. The inbox is the record, so a queueing failure never fails the message itself."""
         if self.outbox is not None:
             try:
-                getattr(self.outbox, hook)(ref_id)
+                getattr(self.outbox, hook)(ref_id, **kwargs)
             except Exception:
                 log.exception("could not queue delivery for %s %s", hook, ref_id)
 
@@ -447,7 +447,7 @@ class LanternStore:
                     "expires_at) VALUES (?,?,?,?,?,?,?,?) RETURNING *",
                     (lid, run_id, kind, json.dumps(params), reason[:1000], status, now, now + APPROVAL_TTL))
         if status == "pending":
-            self._queue("on_approval", r[0]["id"])
+            self._queue("on_approval", r[0]["id"], now=now)   # same clock as the approval itself
         return self._approval(r[0])
 
     def approvals(self, owner: str, status: str | None = "pending", limit: int = 100) -> list[dict]:
