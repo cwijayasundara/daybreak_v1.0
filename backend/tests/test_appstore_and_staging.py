@@ -182,6 +182,15 @@ def test_checks_flag_direct_platform_api_calls(tmp_path, cat, js):
     assert run_checks(d)["passed"]  # legacy apps are not gated
 
 
+def test_checks_see_the_vibe_alias(tmp_path, cat):
+    d = _app_dir(tmp_path, "vibe.call('slack-read', 'x', {}); vibe.call(s, 'list_people', {}); vibe.query('x', {});")
+    res = run_checks(d, _recipe({"people-directory": ["list_people"]}), cat)
+    errs = [i["message"] for i in res["issues"] if i["severity"] == "error"]
+    assert "calls slack-read.x, which is not in this app's recipe" in errs
+    assert any("query_dataset" in m for m in errs)
+    assert any("can't verify" in i["message"] for i in res["issues"] if i["severity"] == "warning")
+
+
 def test_legacy_checks_unchanged(tmp_path):
     d = _app_dir(tmp_path, GOOD_APP["app.js"] + "daybreak.call('anything', 'goes', {});")
     assert run_checks(d)["passed"]

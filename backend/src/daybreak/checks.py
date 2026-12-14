@@ -14,9 +14,10 @@ SECRET = re.compile(r"(sk-[A-Za-z0-9]{16,}|api[_-]?key\s*[:=]\s*['\"][^'\"]{8,}|
 EXTERNAL_ASSET = re.compile(r"<(script|link|img|iframe)[^>]+(src|href)\s*=\s*['\"](https?:)?//", re.I)
 EXTERNAL_FETCH = re.compile(r"(fetch|XMLHttpRequest|WebSocket|EventSource)\s*\(\s*['\"`](https?:|wss?:)?//", re.I)
 
-CALL_START = re.compile(r"daybreak\.call\(")
-CALL = re.compile(r"daybreak\.call\(\s*(['\"`])([^'\"`]+)\1\s*,\s*(['\"`])([^'\"`]+)\3")
-DATA_CALL = re.compile(r"daybreak\.(query|describe|datasets)\(")
+# window.vibe is the SDK's old name for window.daybreak (apps built before the rename), so both are checked.
+CALL_START = re.compile(r"(?:daybreak|vibe)\.call\(")
+CALL = re.compile(r"(?:daybreak|vibe)\.call\(\s*(['\"`])([^'\"`]+)\1\s*,\s*(['\"`])([^'\"`]+)\3")
+DATA_CALL = re.compile(r"(?:daybreak|vibe)\.(query|describe|datasets)\(")
 _DATA_TOOL = {"query": "query_dataset", "describe": "describe_dataset", "datasets": "list_datasets"}
 # A string literal naming a platform API path: a raw fetch there would skip the recipe gate the SDK goes through.
 PLATFORM_API = re.compile(r"""(['"`])[^'"`\n]*/api/(?:data|apps)/""")
