@@ -140,6 +140,14 @@ def test_accept_suggestion_merges_into_draft(client_for, platform):
     assert client_for("bob").post(f"{url}/{slack['id']}", json={"accept": False}).status_code == 403
 
 
+def test_accept_server_suggestion_merges_tools(client_for, platform):
+    alice = client_for("alice")
+    app = alice.post("/api/apps", json={"name": "People", "recipe": PEOPLE}).json()
+    s = platform.store.add_suggestion(app["id"], "server", "people-directory", ["get_person"], "look one up")
+    assert alice.post(f"/api/apps/{app['id']}/suggestions/{s['id']}", json={"accept": True}).status_code == 200
+    assert platform.store.draft_recipe(app["id"])["servers"] == {"people-directory": ["list_people", "get_person"]}
+
+
 def test_accept_suggestion_on_legacy_app_starts_from_legacy_recipe(client_for, platform):
     alice = client_for("alice")
     app = alice.post("/api/apps", json={"name": "Old"}).json()

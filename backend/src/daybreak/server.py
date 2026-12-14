@@ -291,7 +291,9 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             draft = p.recipe_of(app).to_json()
             if s["kind"] == "server":
                 server = p.catalogue.servers.get(s["part_id"])
-                draft["servers"][s["part_id"]] = s["tools"] or ([t.name for t in server.tools] if server else [])
+                suggested = s["tools"] or ([t.name for t in server.tools] if server else [])
+                existing = draft["servers"].get(s["part_id"], [])
+                draft["servers"][s["part_id"]] = list(dict.fromkeys([*existing, *suggested]))  # union, in order
             elif s["kind"] == "skill":
                 draft["skills"].append(s["part_id"])
             else:
