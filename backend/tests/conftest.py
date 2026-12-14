@@ -8,6 +8,7 @@ import pytest
 from daybreak.appstore import AppStore
 from daybreak.db import PostgresDatabase, SqliteDatabase
 from daybreak.objects import open_object_store
+from daybreak.catalogue import load_catalogue
 from daybreak.config import load_settings
 from daybreak.enterprise_data import EnterpriseData
 
@@ -115,6 +116,11 @@ def store(registry_settings):
     db = PostgresDatabase(s.database_url, s.registry_schema) if s.database_url else SqliteDatabase(s.data_dir / "platform.db")
     yield AppStore(s.data_dir, s.slots, db, open_object_store(s))
     db.close()
+
+
+@pytest.fixture
+def cat(settings):
+    return load_catalogue(settings.catalogue_dir, settings.skills_dir)
 
 
 @pytest.fixture
