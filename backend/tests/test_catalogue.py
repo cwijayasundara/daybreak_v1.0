@@ -85,6 +85,22 @@ def test_tool_flags_must_be_yaml_bools(tmp_path, settings, field, value):
         load_catalogue(cat, settings.skills_dir)
 
 
+def test_server_module_must_be_registered(tmp_path, settings):
+    cat = _copy(tmp_path, settings)
+    path = cat / "servers/people-directory.yaml"
+    path.write_text(path.read_text().replace("module: people", "module: nope"))
+    with pytest.raises(CatalogueError, match=r"servers/people-directory\.yaml.*module 'nope'"):
+        load_catalogue(cat, settings.skills_dir)
+
+
+def test_server_tools_must_be_implemented(tmp_path, settings):
+    cat = _copy(tmp_path, settings)
+    path = cat / "servers/people-directory.yaml"
+    path.write_text(path.read_text() + '  - {name: fire_person, readonly: false, runtime: false, description: "x"}\n')
+    with pytest.raises(CatalogueError, match=r"servers/people-directory\.yaml.*fire_person"):
+        load_catalogue(cat, settings.skills_dir)
+
+
 def test_missing_frontmatter_names_the_file(tmp_path, settings):
     cat = _copy(tmp_path, settings)
     (cat / "prompts/analyst.md").write_text("no frontmatter here")

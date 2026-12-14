@@ -210,6 +210,27 @@ class Catalogue:
         }
 
 
+def _check_modules(servers: dict[str, ServerDef]) -> None:
+    """Every server's module is in daybreak.servers.REGISTRY and implements every tool its YAML lists.
+    Imported here, not at the top: daybreak.servers imports settings and data modules that must not load first."""
+    from daybreak.config import Settings
+    from daybreak.servers import REGISTRY, ToolContext
+
+    # tools(ctx) only builds closures, so a placeholder context is enough to read the implemented names.
+    probe = ToolContext(viewer={}, data=None, fixtures=True, settings=Settings(
+        data_dir=Path("."), main_model="", judge_model="", ollama_num_ctx=0, ollama_think=False,
+        skills_dir=Path("."), catalogue_dir=Path("."), web_dist=Path(".")))
+    for s in servers.values():
+        where = f"servers/{s.id}.yaml"
+        if s.module not in REGISTRY:
+            raise CatalogueError(f"{where}: module {s.module!r} is not a server module "
+                                 f"(known: {', '.join(sorted(REGISTRY))})")
+        implemented = set(REGISTRY[s.module].tools(probe))
+        missing = [t.name for t in s.tools if t.name not in implemented]
+        if missing:
+            raise CatalogueError(f"{where}: module {s.module!r} does not implement {', '.join(missing)}")
+
+
 def load_catalogue(catalogue_dir: Path, skills_dir: Path) -> Catalogue:
     catalogue_dir, skills_dir = Path(catalogue_dir), Path(skills_dir)
     servers, prompts, templates, skills = {}, {}, {}, {}
@@ -225,6 +246,7 @@ def load_catalogue(catalogue_dir: Path, skills_dir: Path) -> Catalogue:
     for p in skill_paths:
         skills[p.parent.name] = _load_skill(p, f"{p.parent.name}/SKILL.md")
 
+    _check_modules(servers)
     for k in skills.values():
         if k.requires_server and k.requires_server not in servers:
             raise CatalogueError(f"{k.id}/SKILL.md: requires_server {k.requires_server!r} is not a catalogue server")
