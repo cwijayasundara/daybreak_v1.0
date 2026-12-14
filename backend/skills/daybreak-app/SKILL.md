@@ -36,6 +36,11 @@ daybreak.barChart(document.getElementById("chart"), r.rows.map(x => x[0]), r.row
 `daybreak.barChart` handles negative values (drawn left of a zero axis). Use it rather than hand-drawing bars.
 Metric columns are named `<op>_<column>` (`sum_amount`), and a plain count is `count`. Rows are arrays in `columns` order.
 
+Other servers in your recipe: `await daybreak.call(server, tool, args)` returns the tool's JSON, e.g.
+`daybreak.call("people-directory", "list_people", {region: "EMEA"})`. Only the recipe's read-only tools work, and
+they run as the viewer. It throws like `query`: `.status` 403 (not allowed or no access) or 503 (not connected);
+show the message. Enterprise data still goes through `daybreak.query`, `daybreak.describe` and `daybreak.datasets`.
+
 ## Staging and review
 Call `stage_preview(note, slot)` after each meaningful change. The gate opens the app in a headless browser
 three times: as you (the owner); as a viewer with your groups but fewer regions (one region, or none), whose

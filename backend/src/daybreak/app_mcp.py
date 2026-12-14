@@ -75,7 +75,8 @@ def create_mcp(platform: Platform, acting_user: str) -> FastMCP:
                     target = workspace / name
                     target.parent.mkdir(parents=True, exist_ok=True)
                     target.write_bytes(data)
-                result = await stage(store, platform.judge, app_id, slot, note, platform.browser, workspace)
+                result = await stage(store, platform.judge, app_id, slot, note, platform.browser, workspace,
+                                     recipe=store.draft_recipe(app_id), catalogue=platform.catalogue)
             store.audit(user, app_id, "mcp_stage", {"slot": slot, "version": result["version"]})
             return result
         finally:

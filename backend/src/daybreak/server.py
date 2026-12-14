@@ -3,6 +3,7 @@ import asyncio
 import json
 import mimetypes
 import os
+import shutil
 import socket
 import uuid
 from contextlib import asynccontextmanager
@@ -394,17 +395,26 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             return []
         # Rebuild state through the graph: raw checkpoints do not carry the full message list.
         from daybreak.builder import make_builder
-        agent = await make_builder(app, user["name"], p.store, None, p.settings, p.checkpointer, [], None, p.lg_store)
+        agent = await make_builder(app, user["name"], p.store, None, p.settings, p.checkpointer, [], None, p.lg_store,
+                                   recipe=p.recipe_of(app), catalogue=p.catalogue)
         state = await agent.aget_state(thread(app["id"]))
         return [v for v in (msg_view(m) for m in state.values.get("messages", [])) if v]
 
     class Chat(BaseModel):
         message: str
 
+    def suggestion_of(content: str) -> dict | None:
+        """The suggestion row a suggest_part result carries (None for an error)."""
+        try:
+            return json.loads(content).get("suggestion")
+        except (ValueError, AttributeError):
+            return None
+
     @api.post("/api/apps/{app_id}/chat")
     async def chat(body: Chat, request: Request, app: dict = Depends(owned_app), user: dict = Depends(current_user)):
         p = P(request)
-        stale = p.stale(p.recipe_of(app))
+        recipe = p.recipe_of(app)
+        stale = p.stale(recipe)
         if stale:
             raise HTTPException(409, "replace stale parts first: " + ", ".join(stale))
         holder = f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
@@ -423,14 +433,16 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 return f"data: {json.dumps(obj, default=str)}\n\n"
             renewer = asyncio.create_task(keep_lease())
             try:
-                from daybreak.builder import make_builder
-                tools = await p.data_tools_for(app["owner"])
+                from daybreak import builder
+                tools = (p._data_tools if p._data_tools is not None  # injected by tests
+                         else await builder.recipe_tools(app["owner"], recipe, p.catalogue, p.settings))
                 # The builder edits a scratch checkout of the draft; whatever it wrote is committed back at the end,
                 # even if the run fails, so no work is lost and any server can pick up the next run.
                 with p.store.checkout(app["id"]) as workspace:
                     try:
-                        agent = await make_builder(app, user["name"], p.store, p.judge, p.settings, p.checkpointer, tools,
-                                                   p.browser, p.lg_store, workspace)
+                        agent = await builder.make_builder(app, user["name"], p.store, p.judge, p.settings,
+                                                           p.checkpointer, tools, p.browser, p.lg_store, workspace,
+                                                           recipe=recipe, catalogue=p.catalogue)
                         async for mode, chunk in agent.astream(
                                 {"messages": [{"role": "user", "content": body.message}]},
                                 config=thread(app["id"]), stream_mode=["messages", "updates"]):
@@ -452,7 +464,10 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                                             yield sse({"type": "tool_result", "name": m.name, "text": content[:4000]})
                                             if m.name == "stage_preview":
                                                 yield sse({"type": "staged"})
+                                            elif m.name == "suggest_part" and (row := suggestion_of(content)):
+                                                yield sse({"type": "suggestion", "suggestion": row})
                     finally:
+                        shutil.rmtree(builder.run_skills_dir(workspace), ignore_errors=True)
                         p.store.commit_workspace(app["id"], workspace)
                 yield sse({"type": "done"})
             except Exception as e:  # surface failures to the UI instead of a dead stream
