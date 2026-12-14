@@ -18,9 +18,13 @@ CALL_START = re.compile(r"daybreak\.call\(")
 CALL = re.compile(r"daybreak\.call\(\s*(['\"`])([^'\"`]+)\1\s*,\s*(['\"`])([^'\"`]+)\3")
 DATA_CALL = re.compile(r"daybreak\.(query|describe|datasets)\(")
 _DATA_TOOL = {"query": "query_dataset", "describe": "describe_dataset", "datasets": "list_datasets"}
+# A string literal naming a platform API path: a raw fetch there would skip the recipe gate the SDK goes through.
+PLATFORM_API = re.compile(r"""(['"`])[^'"`\n]*/api/(?:data|apps)/""")
 
 
 def _check_recipe_use(text: str, recipe: Recipe, catalogue: Catalogue | None, name: str, issue) -> None:
+    if PLATFORM_API.search(text):
+        issue("error", "calls a platform API directly; use the daybreak SDK", name)
     literal = {m.start() for m in CALL.finditer(text)}
     for m in CALL_START.finditer(text):
         if m.start() not in literal:

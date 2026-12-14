@@ -169,6 +169,19 @@ def test_checks_flag_query_without_enterprise_data(tmp_path, cat):
     assert run_checks(d, full, cat)["passed"]
 
 
+@pytest.mark.parametrize("js", [
+    "fetch('/api/data/query', {method: 'POST'});",
+    'fetch(`/api/apps/${id}/call`, {method: "POST"});',
+    'const url = "/api/apps/" + id + "/call";',
+])
+def test_checks_flag_direct_platform_api_calls(tmp_path, cat, js):
+    d = _app_dir(tmp_path, js)
+    res = run_checks(d, _recipe({"enterprise-data": ["query_dataset"]}), cat)
+    assert not res["passed"]
+    assert "calls a platform API directly; use the daybreak SDK" in [i["message"] for i in res["issues"]]
+    assert run_checks(d)["passed"]  # legacy apps are not gated
+
+
 def test_legacy_checks_unchanged(tmp_path):
     d = _app_dir(tmp_path, GOOD_APP["app.js"] + "daybreak.call('anything', 'goes', {});")
     assert run_checks(d)["passed"]
