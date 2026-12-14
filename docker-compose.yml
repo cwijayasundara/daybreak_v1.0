@@ -1,0 +1,42 @@
+# Local Postgres for the builder's LangGraph checkpointer (conversations) and store (long-term memory).
+# Port 5433 so it never collides with a locally installed Postgres on 5432.
+services:
+  postgres:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: vibe
+      POSTGRES_PASSWORD: vibe-local-dev
+      POSTGRES_DB: vibe
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - vibe-pg:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vibe -d vibe"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # S3-compatible object storage for app files (drafts, versions, gate screenshots).
+  # SeaweedFS (the MinIO images could not be pulled here). Any S3 endpoint works: AWS S3, R2, GCS XML API.
+  # The platform creates its bucket on startup.
+  objects:
+    image: chrislusf/seaweedfs:latest
+    command: server -dir=/data -ip.bind=0.0.0.0 -s3 -s3.port=8333 -s3.config=/etc/seaweedfs/s3.json
+    ports:
+      - "127.0.0.1:8333:8333"
+    volumes:
+      - vibe-objects:/data
+      - ./infra/seaweedfs-s3.json:/etc/seaweedfs/s3.json:ro
+
+  # Local mail catcher for Lantern email delivery: SMTP on 1025, web UI on http://127.0.0.1:8025.
+  # Nothing leaves your machine. Point DAYBREAK_SMTP_* at a real server (SES, SendGrid, your relay) for real use.
+  mail:
+    image: axllent/mailpit:latest
+    ports:
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
+
+volumes:
+  vibe-pg:
+  vibe-objects:

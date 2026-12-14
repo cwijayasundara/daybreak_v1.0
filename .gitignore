@@ -1,0 +1,11 @@
+.env
+**/.env
+.venv/
+__pycache__/
+backend/.daybreak-data/
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
+.idea/
+.superpowers/
+.DS_Store

@@ -1,0 +1,20 @@
+{
+  "identities": [
+    {
+      "name": "vibe",
+      "credentials": [
+        {
+          "accessKey": "vibe",
+          "secretKey": "vibe-local-dev"
+        }
+      ],
+      "actions": [
+        "Admin",
+        "Read",
+        "Write",
+        "List",
+        "Tagging"
+      ]
+    }
+  ]
+}
