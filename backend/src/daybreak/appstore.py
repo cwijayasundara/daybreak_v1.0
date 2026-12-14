@@ -31,6 +31,14 @@ def _slug(name: str) -> str:
     return (s or "app")[:40]
 
 
+def _dump(recipe: dict | None) -> str | None:
+    return None if recipe is None else json.dumps(recipe)
+
+
+def _load(text: str | None) -> dict | None:
+    return json.loads(text) if text else None
+
+
 class AppStore:
     """Records live in the database; app files live in object storage:
 
@@ -177,13 +185,13 @@ class AppStore:
         return self.objects.get(self._chk(app_id, n) + name)
 
     # apps
-    def create_app(self, owner: str, name: str, description: str = "") -> dict:
+    def create_app(self, owner: str, name: str, description: str = "", recipe: dict | None = None) -> dict:
         name = name.strip()
         if not name:
             raise Blocked("an app needs a name")
         app_id = f"{_slug(name)}-{uuid.uuid4().hex[:6]}"
-        self._x("INSERT INTO apps (id, name, description, owner, created_at) VALUES (?,?,?,?,?)",
-                (app_id, name, description.strip(), owner, time.time()))
+        self._x("INSERT INTO apps (id, name, description, owner, created_at, recipe) VALUES (?,?,?,?,?,?)",
+                (app_id, name, description.strip(), owner, time.time(), _dump(recipe)))
         self.audit(owner, app_id, "create", {"name": name})
         return self.get_app(app_id)
 
@@ -192,21 +200,32 @@ class AppStore:
         if not rows:
             raise NotFound(app_id)
         app = dict(rows[0])
+        app["recipe"] = _load(app["recipe"])
         app["shares"] = self.shares(app_id)
         return app
 
     def list_apps(self) -> list[dict]:
         return [self.get_app(r["id"]) for r in self._x("SELECT id FROM apps ORDER BY created_at DESC")]
 
+    def draft_recipe(self, app_id: str) -> dict | None:
+        """The draft's recipe as a JSON dict; None means a legacy app (the caller supplies the legacy recipe)."""
+        return self.get_app(app_id)["recipe"]
+
+    def set_draft_recipe(self, app_id: str, recipe: dict, actor: str) -> None:
+        self.get_app(app_id)
+        self._x("UPDATE apps SET recipe = ? WHERE id = ?", (_dump(recipe), app_id))
+        self.audit(actor, app_id, "recipe_changed", {"template": recipe.get("template")})
+
     def can_view(self, app: dict, user: str, groups: list[str]) -> bool:
         return app["owner"] == user or bool(set(app["shares"]) & {user, *groups})
 
     # versions and slots
-    def snapshot(self, app_id: str, note: str, src: Path) -> int:
+    def snapshot(self, app_id: str, note: str, src: Path, recipe: dict | None = None) -> int:
         """Upload the files in src as the next immutable version and record it."""
         self.get_app(app_id)
         n = (self._x("SELECT COALESCE(MAX(n), 0) AS m FROM versions WHERE app_id = ?", (app_id,))[0]["m"]) + 1
-        self._x("INSERT INTO versions (app_id, n, created_at, note) VALUES (?,?,?,?)", (app_id, n, time.time(), note))
+        self._x("INSERT INTO versions (app_id, n, created_at, note, recipe) VALUES (?,?,?,?,?)",
+                (app_id, n, time.time(), note, _dump(recipe)))
         self._upload_dir(src, self._ver(app_id, n))
         return n
 
@@ -217,6 +236,7 @@ class AppStore:
             v["checks"] = json.loads(v["checks"]) if v["checks"] else None
             v["verdict"] = json.loads(v["verdict"]) if v["verdict"] else None
             v["was_published"] = bool(v["was_published"])
+            v["recipe"] = _load(v["recipe"])
             out.append(v)
         return out
 
@@ -225,6 +245,9 @@ class AppStore:
             if v["n"] == n:
                 return v
         raise NotFound(f"{app_id} v{n}")
+
+    def version_recipe(self, app_id: str, n: int) -> dict | None:
+        return self.version(app_id, n)["recipe"]
 
     def record_checks(self, app_id: str, n: int, checks: dict) -> None:
         self._x("UPDATE versions SET checks = ? WHERE app_id = ? AND n = ?", (json.dumps(checks), app_id, n))
@@ -291,6 +314,39 @@ class AppStore:
         self._x("DELETE FROM shares WHERE app_id = ? AND principal = ?", (app_id, principal))
         self.audit(actor, app_id, "unshare", {"principal": principal})
         return self.get_app(app_id)
+
+    # suggestions: parts the builder proposes adding to the recipe, for the owner to accept or dismiss
+    SUGGESTION_KINDS = ("server", "skill", "prompt")
+
+    @staticmethod
+    def _suggestion(row: dict) -> dict:
+        return {**row, "tools": json.loads(row["tools"])}
+
+    def add_suggestion(self, app_id: str, kind: str, part_id: str, tools: list[str], reason: str) -> dict:
+        """Record a pending suggestion; an identical pending (kind, part_id) returns the existing row."""
+        if kind not in self.SUGGESTION_KINDS:
+            raise ValueError(f"suggestion kind must be one of {', '.join(self.SUGGESTION_KINDS)}")
+        self.get_app(app_id)
+        rows = self._x("SELECT * FROM app_suggestions WHERE app_id = ? AND kind = ? AND part_id = ? AND status = 'pending'",
+                       (app_id, kind, part_id))
+        if not rows:
+            rows = self._x("INSERT INTO app_suggestions (app_id, kind, part_id, tools, reason, status, created_at) "
+                           "VALUES (?,?,?,?,?,'pending',?) RETURNING *",
+                           (app_id, kind, part_id, json.dumps(tools), reason, time.time()))
+        return self._suggestion(rows[0])
+
+    def suggestions(self, app_id: str, status: str = "pending") -> list[dict]:
+        return [self._suggestion(r) for r in self._x(
+            "SELECT * FROM app_suggestions WHERE app_id = ? AND status = ? ORDER BY id", (app_id, status))]
+
+    def resolve_suggestion(self, app_id: str, sid: int, status: str) -> dict:
+        if status not in ("accepted", "dismissed"):
+            raise ValueError("status must be accepted or dismissed")
+        rows = self._x("UPDATE app_suggestions SET status = ? WHERE id = ? AND app_id = ? RETURNING *",
+                       (status, sid, app_id))
+        if not rows:
+            raise NotFound(f"{app_id} suggestion {sid}")
+        return self._suggestion(rows[0])
 
     # audit
     def audit(self, actor: str, app_id: str | None, action: str, detail: dict) -> None:

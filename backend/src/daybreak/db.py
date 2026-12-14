@@ -81,7 +81,14 @@ SCHEMA = [
         id {serial}, lantern_id TEXT NOT NULL, run_id INTEGER, kind TEXT NOT NULL, params TEXT NOT NULL,
         reason TEXT NOT NULL, status TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL,
         expires_at DOUBLE PRECISION NOT NULL, decided_by TEXT, decided_at DOUBLE PRECISION, result TEXT)""",
+    # App builder: parts the builder suggests adding to an app's recipe (see appstore.py)
+    """CREATE TABLE IF NOT EXISTS app_suggestions (
+        id {serial}, app_id TEXT NOT NULL, kind TEXT NOT NULL, part_id TEXT NOT NULL, tools TEXT NOT NULL DEFAULT '[]',
+        reason TEXT NOT NULL, status TEXT NOT NULL, created_at DOUBLE PRECISION NOT NULL)""",
 ]
+
+# Columns added after first release: (table, column, type). Applied after SCHEMA, safe to repeat.
+MIGRATIONS = [("apps", "recipe", "TEXT"), ("versions", "recipe", "TEXT")]
 
 
 class Database(Protocol):
@@ -102,6 +109,9 @@ class SqliteDatabase:
         self._lock = threading.Lock()
         for stmt in SCHEMA:
             self.execute(stmt.format(serial="INTEGER PRIMARY KEY AUTOINCREMENT"))
+        for table, column, typ in MIGRATIONS:
+            if column not in [r["name"] for r in self.execute(f"PRAGMA table_info({table})")]:
+                self.execute(f"ALTER TABLE {table} ADD COLUMN {column} {typ}")
 
     def execute(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._lock:
@@ -134,6 +144,8 @@ class PostgresDatabase:
                 c.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
         for stmt in SCHEMA:
             self.execute(stmt.format(serial="BIGSERIAL PRIMARY KEY"))
+        for table, column, typ in MIGRATIONS:
+            self.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {typ}")
 
     def execute(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._pool.connection() as c:
