@@ -6,8 +6,12 @@ from dotenv import load_dotenv
 
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 # Project-level .env first (OPENAI_API_KEY lives there), then backend/.env overrides.
-load_dotenv(BACKEND_ROOT.parent / ".env")
-load_dotenv(BACKEND_ROOT / ".env", override=True)
+# Tool servers are started with DAYBREAK_DOTENV=off: they get only the settings handed to them, not every secret.
+if os.environ.get("DAYBREAK_DOTENV") != "off":
+    load_dotenv(BACKEND_ROOT.parent / ".env")
+    load_dotenv(BACKEND_ROOT / ".env", override=True)
+
+LOOPBACK = {"127.0.0.1", "localhost", "::1"}
 
 
 @dataclass(frozen=True)
@@ -49,6 +53,13 @@ class Settings:
     slack_team_id: str | None = None             # if set, clicks from any other Slack workspace are refused
     slack_users: tuple[tuple[str, str], ...] = ()    # Daybreak user -> Slack member ID (the directory)
     delivery_content: str = "full"               # full: message text in email/Slack; link: a pointer only
+    dev_login: bool = True          # sign in as any demo user without a password (local development only)
+
+
+def _dev_login() -> bool:
+    """Password-free sign-in: on when the server listens on this machine only, unless DAYBREAK_DEV_LOGIN says."""
+    choice = os.environ.get("DAYBREAK_DEV_LOGIN")
+    return choice == "on" if choice else os.environ.get("DAYBREAK_HOST", "127.0.0.1") in LOOPBACK
 
 
 def load_settings() -> Settings:
@@ -99,4 +110,5 @@ def load_settings() -> Settings:
         slack_users=tuple(tuple(p.split("=", 1)) for p in os.environ.get("DAYBREAK_SLACK_USERS", "").split(",")
                           if "=" in p),
         delivery_content=os.environ.get("DAYBREAK_DELIVERY_CONTENT", "full"),
+        dev_login=_dev_login(),
     )

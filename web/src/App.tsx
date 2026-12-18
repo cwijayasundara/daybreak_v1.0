@@ -213,6 +213,8 @@ function Memory({ refreshKey }: { refreshKey: unknown }) {
   );
 }
 
+// /apps/... is a platform page that runs the app in its own sandboxed frame (backend app_sandbox.py),
+// so these iframes need no sandbox attribute.
 function LiveViewer({ app }: { app: AppT }) {
   return (
     <div className="live">
@@ -220,7 +222,7 @@ function LiveViewer({ app }: { app: AppT }) {
         <strong>{app.name}</strong> <span className="muted">by {app.owner_name} · v{app.published_version}</span>
         <a className="link" href={`/apps/${app.id}/live/`} target="_blank" rel="noreferrer">Open in new tab ↗</a>
       </div>
-      <iframe title={app.name} src={`/apps/${app.id}/live/`} sandbox="allow-scripts allow-same-origin" />
+      <iframe title={app.name} src={`/apps/${app.id}/live/`} />
     </div>
   );
 }
@@ -362,7 +364,7 @@ function Builder({ app: initial, onChange, firstMessage, onFirstSent }: {
               {pinned != null && <span className="chip">viewing v{pinned} <button className="link" onClick={() => setPinned(null)}>×</button></span>}
               {src && <a className="link right" href={src} target="_blank" rel="noreferrer">Open ↗</a>}
             </div>
-            {src ? <iframe key={src + frameKey} title="preview" src={src} sandbox="allow-scripts allow-same-origin" />
+            {src ? <iframe key={src + frameKey} title="preview" src={src} />
               : <div className="center muted">Nothing staged here yet. Ask the builder for an app.</div>}
             {version && <ReviewCard app={app} version={version} onApp={(a) => { setApp(a); onChange(); }} />}
           </div>

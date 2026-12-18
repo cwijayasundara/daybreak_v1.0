@@ -26,6 +26,13 @@ SCHEMA = [
     "CREATE INDEX IF NOT EXISTS audit_app ON audit (app_id, id)",
     """CREATE TABLE IF NOT EXISTS run_leases (
         app_id TEXT PRIMARY KEY, holder TEXT NOT NULL, expires_at DOUBLE PRECISION NOT NULL)""",
+    # What a running app may do, and as whom (see app_sandbox.py)
+    """CREATE TABLE IF NOT EXISTS app_sessions (
+        token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, app_id TEXT NOT NULL, place TEXT NOT NULL,
+        n INTEGER NOT NULL, expires_at DOUBLE PRECISION NOT NULL)""",
+    # Who is signed in (see sign_in.py)
+    """CREATE TABLE IF NOT EXISTS login_sessions (
+        token_hash TEXT PRIMARY KEY, user_id TEXT NOT NULL, expires_at DOUBLE PRECISION NOT NULL)""",
     # Lanterns: persistent agents (see lanterns.py)
     """CREATE TABLE IF NOT EXISTS lanterns (
         id TEXT PRIMARY KEY, owner TEXT NOT NULL, name TEXT NOT NULL, instructions TEXT NOT NULL,
@@ -88,7 +95,10 @@ SCHEMA = [
 ]
 
 # Columns added after first release: (table, column, type). Applied after SCHEMA, safe to repeat.
-MIGRATIONS = [("apps", "recipe", "TEXT"), ("versions", "recipe", "TEXT")]
+MIGRATIONS = [("apps", "recipe", "TEXT"), ("versions", "recipe", "TEXT"),
+              # runs that have claimed this event, and when a failed one may be tried again
+              ("lantern_events", "attempts", "INTEGER NOT NULL DEFAULT 0"),
+              ("lantern_events", "retry_at", "DOUBLE PRECISION")]
 
 
 class Database(Protocol):

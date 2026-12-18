@@ -211,9 +211,20 @@ webhooks.
   Publish needs passed checks and a passed review; a private app's owner may override a failed review, but a
   shared app may only run reviewed versions, and sharing requires a reviewed live version.
 - `enterprise_data.py` / `mcp_server.py`: demo datasets with group access and per-region row filtering,
-  exposed over MCP to the builder and over `/api/data/*` to running apps (as the viewer).
+  exposed over MCP to the builder and, as the viewer, to running apps through their runtime API.
 - `server.py`: FastAPI API, SSE chat stream, app hosting (staging slots and versions owner-only; live for
   shared viewers) with a strict Content-Security-Policy, and the built UI.
+- `app_sandbox.py`: keeps running apps apart from the platform. `/apps/<id>/live/` (also `slot/<n>/`, `v/<n>/`) is a
+  platform page that checks the viewer and holds a sandboxed iframe. The app's files load from `/apps/run/<token>/f/`
+  under a CSP `sandbox` without `allow-same-origin`, so app code has no platform cookie, storage or API access, even
+  when opened in its own tab. Its one credential is that token: one viewer, one app, read-only runtime calls under
+  `/apps/run/<token>/api/`, 12 hours or until sign-out, with access re-checked on every call. Tokens appear in
+  request paths, so treat access logs as sensitive.
+- `sign_in.py`: sign-in sessions. The cookie is a random token (stored hashed, 12 hours, ended by sign-out). The
+  password-free picker works only while `DAYBREAK_HOST` is this machine (the default); `DAYBREAK_DEV_LOGIN=on|off`
+  overrides that. Leave it off on any server, proxy or tunnel other people can reach.
+- **Data reads are audited** as `app_data` (from an app) or `data_read` (signed-in API): person, dataset and status,
+  never filters or rows. They stay in the `audit` table and out of an app's activity list.
 - `web/`: React UI: app list, builder chat, slot preview with review card, versions with publish/rollback,
   sharing, activity log.
 
@@ -238,8 +249,8 @@ have no recipe and behave as the **legacy** recipe (all enterprise-data tools, t
   - Restart the backend. A part whose file changes shows as stale in recipes that use it until it is replaced or
     re-saved.
 - **`daybreak.call(server, tool, args)`:** how a running app reads from a catalogue server beyond the datasets
-  (`daybreak.query` and friends), for example `daybreak.call("slack-read", "list_my_channels", {})`. It posts to
-  `/api/apps/<id>/call` and runs as the person viewing the app. The runtime is read-only: a tool is callable only
+  (`daybreak.query` and friends), for example `daybreak.call("slack-read", "list_my_channels", {})`. It goes
+  through the app's runtime API and runs as the person viewing the app. The runtime is read-only: a tool is callable only
   if its YAML marks it `readonly: true` and `runtime: true` and it is in the version's recipe. Each call is
   audited as `app_call` with server, tool and status, never the arguments.
 - **Safety rules:** people-directory returns no email addresses; slack-read caps `limit` at 50 and caches per
@@ -254,6 +265,9 @@ have no recipe and behave as the **legacy** recipe (all enterprise-data tools, t
   - **Each run** claims the pending events, gets them plus its last 5 run summaries in its prompt, and records a
     summary and a compact tool-call log. Runs fail closed: errors and timeouts (`DAYBREAK_LANTERN_TIMEOUT`,
     default 300 s) are recorded and never stop the scheduler.
+  - **Failed runs give their events back.** They are tried again after 1 minute, then 5; after 3 failed runs they are
+    dropped and the Lantern's notice says so. Runs cut short by a crash are closed and recovered by any server. A
+    retry is a new run, so a message sent before the failure may be sent again.
   - **Budgets:** a daily run budget per Lantern (over budget: the slot is skipped, events are kept, the UI says
     why); at most 5 messages and 3 approval requests per run.
   - **One run per Lantern across all servers,** via the same lease table as builder runs; the scheduler re-checks
@@ -299,7 +313,7 @@ have no recipe and behave as the **legacy** recipe (all enterprise-data tools, t
     the `group_by` columns or the first column), on any change or only when rows are added (`rows_added`).
   - **Backlog:** changes that pile up while the Lantern is busy, paused or over budget stay one up-to-date event
     per watch, and a change that reverts before the Lantern looks is dropped. The baseline moves forward when a
-    run picks the event up.
+    run that was given the event succeeds.
   - **Who sets them up:** the owner, on the Data watches tab, or the Lantern itself (`add_watch`, `list_watches`,
     `remove_watch`). At most 5 per Lantern.
   - **Safety:** each check is claimed atomically, so several servers never double-report. A watch whose query stops
@@ -352,7 +366,8 @@ have no recipe and behave as the **legacy** recipe (all enterprise-data tools, t
 ## Not done yet (next steps)
 
 Before real users:
-- Real sign-in (OIDC/SSO) instead of the dev user picker and plain user cookie.
+- Real sign-in (OIDC/SSO) instead of the password-free user picker. Sessions themselves are ready for it
+  (`sign_in.py`).
 - Real enterprise data behind an MCP gateway with per-user token exchange, instead of the demo database.
 - Blocking database and S3 calls inside async handlers should move to worker threads before high load.
 - Secrets in a vault, a container image for the server, CI, TLS, backups and bucket lifecycle rules.

@@ -4,13 +4,14 @@ Pass 1 ("owner") runs as the app owner against the real data layer. Pass 2 ("res
 data as a viewer with the owner's groups but fewer regions (one region, or none for a single-region owner), to
 show the app respects narrower access and handles partial or empty results. Pass 3 ("denied") answers every
 data call with 403, to prove the app explains the problem instead of crashing or going blank. All passes run
-behind the production Content-Security-Policy. Everything is served through request interception, so no
+behind the production Content-Security-Policy, sandbox included. Everything is served through request interception, so no
 server needs to be running.
 """
 import json
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
+from daybreak.app_sandbox import APP_CSP
 from daybreak.catalogue import Catalogue
 from daybreak.enterprise_data import USERS, AccessDenied, BadQuery, EnterpriseData
 from daybreak.recipe import Recipe, legacy_recipe
@@ -20,10 +21,9 @@ ALL_REGIONS = sorted({r for u in USERS.values() for r in u["regions"]})
 RUNS = (("owner", "as the owner"), ("restricted", "as a viewer with less access"), ("denied", "with data access denied"))
 
 ORIGIN = "http://daybreak.check"
-APP_PREFIX = "/apps/check/v/0/"
+RUN = "/apps/run/check"           # what a viewer's frame loads: files under /f/, the runtime API under /api/
+APP_PREFIX = f"{RUN}/f/"
 SDK = Path(__file__).parent / "sdk" / "daybreak.js"
-APP_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-           "img-src 'self' data:; connect-src 'self'")
 LOAD_TIMEOUT_MS = 15_000
 IDLE_TIMEOUT_MS = 8_000
 SETTLE_MS = 800
@@ -31,7 +31,8 @@ MIN_VISIBLE_CHARS = 1  # "blank" means no visible text at all
 TEXT_EXCERPT = 3_000
 
 
-CALL_PATH = "/api/apps/check/call"
+CALL_PATH = "/api/call"
+CORS = {"Access-Control-Allow-Origin": "*"}   # a sandboxed page has no origin of its own
 
 
 class _Env:
@@ -101,8 +102,9 @@ async def _visit(browser, version_dir: Path, env: _Env, user_id: "str | dict", d
         if path == "/favicon.ico":
             return await route.fulfill(status=204)
         if path in ("/sdk/daybreak.js", "/sdk/vibe.js"):
-            return await route.fulfill(path=str(SDK), content_type="text/javascript")
-        if path.startswith("/api/"):
+            return await route.fulfill(path=str(SDK), content_type="text/javascript", headers=CORS)
+        if path.startswith(f"{RUN}/api/"):
+            path = path.removeprefix(RUN)
             status, payload = await _api(env, user_id, deny, req.method, path, req.post_data)
             recorded = path
             if path == CALL_PATH:
@@ -114,14 +116,14 @@ async def _visit(browser, version_dir: Path, env: _Env, user_id: "str | dict", d
             if path.startswith("/api/data/") or path == CALL_PATH:
                 seen["data_calls"].append({"path": recorded, "status": status,
                                            "detail": payload.get("detail") if isinstance(payload, dict) else None})
-            return await route.fulfill(status=status, json=payload)
+            return await route.fulfill(status=status, json=payload, headers=CORS)
         if path.startswith(APP_PREFIX):
             rel = path[len(APP_PREFIX):] or "index.html"
             target = (root / rel).resolve()
             if target.is_dir():
                 target = target / "index.html"
             if target.is_relative_to(root) and target.is_file():
-                return await route.fulfill(path=str(target), headers={"Content-Security-Policy": APP_CSP})
+                return await route.fulfill(path=str(target), headers={"Content-Security-Policy": APP_CSP, **CORS})
         return await route.fulfill(status=404, body="not found")
 
     await context.route("**/*", handle)

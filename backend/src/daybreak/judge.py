@@ -10,11 +10,21 @@ from typing import Protocol
 
 from openevals.llm import create_llm_as_judge
 
+from daybreak.checks import TEXT_SUFFIXES
 from daybreak.config import Settings
 from daybreak.models import make_model
 
 PASS_SCORE = 0.7
-MAX_FILE_CHARS = 20_000
+MAX_REVIEW_CHARS = 400_000     # spec and files together, about 100,000 tokens
+CHARS_PER_CONTEXT_TOKEN = 2    # a local judge: files may fill about half the context; the rest is for the evidence
+
+
+def max_review_chars(settings: Settings) -> int:
+    """The most app text the judge can read in one review. Ollama drops what does not fit without saying so."""
+    if settings.judge_model.startswith("ollama:"):
+        return min(MAX_REVIEW_CHARS, settings.ollama_num_ctx * CHARS_PER_CONTEXT_TOKEN)
+    return MAX_REVIEW_CHARS
+
 
 VERDICT_SCHEMA = {
     "title": "verdict",
@@ -149,15 +159,21 @@ def _screenshots(shots_dir: Path | None) -> list:
 
 
 def _render_files(version_dir: Path) -> tuple[str, str]:
+    """The spec, and every other file in full. Nothing is shortened or left out: what the judge is not shown,
+    it cannot refuse. A file that is not text is listed by name and size."""
     spec_path = version_dir / "spec.md"
     spec = spec_path.read_text(errors="replace") if spec_path.exists() else "(no spec.md)"
     parts = []
     for p in sorted(version_dir.rglob("*")):
-        if p.is_file() and p.name != "spec.md" and p.suffix in {".html", ".js", ".css", ".json", ".svg", ".md"}:
-            text = p.read_text(errors="replace")
-            if len(text) > MAX_FILE_CHARS:
-                text = text[:MAX_FILE_CHARS] + "\n... (truncated)"
-            parts.append(f'<file path="{p.relative_to(version_dir)}">\n{text}\n</file>')
+        if not p.is_file() or p == spec_path:
+            continue
+        data = p.read_bytes()
+        try:
+            text = data.decode()
+        except UnicodeDecodeError:
+            text = (data.decode(errors="replace") if p.suffix.lower() in TEXT_SUFFIXES
+                    else f"(not text: {len(data)} bytes, contents not shown)")
+        parts.append(f'<file path="{p.relative_to(version_dir)}">\n{text}\n</file>')
     return spec, "\n".join(parts) or "(no files)"
 
 
@@ -180,6 +196,7 @@ def render_inputs(version_dir: Path, checks: dict, recipe: dict | None) -> str:
 class LLMJudge:
     def __init__(self, settings: Settings):
         self.model_name = settings.judge_model
+        self.max_chars = max_review_chars(settings)
         self._model = make_model(settings.judge_model, settings)
         self._evaluators: dict[str, object] = {}  # one evaluator per prompt variant
 
@@ -192,7 +209,12 @@ class LLMJudge:
 
     async def evaluate(self, version_dir: Path, checks: dict, shots_dir: Path | None = None,
                        recipe: dict | None = None) -> dict:
-        _, files = _render_files(version_dir)
+        spec, files = _render_files(version_dir)
+        if (size := len(spec) + len(files)) > self.max_chars:     # fail closed, rather than review part of it
+            message = (f"This app is too large to review in full: {size:,} characters of spec and files, and the "
+                       f"limit is {self.max_chars:,}. Make it smaller, e.g. remove embedded data or unused code.")
+            return {"pass": False, "score": 0.0, "summary": message, "judge_model": self.model_name,
+                    "issues": [{"severity": "blocker", "message": message}]}
         inputs = render_inputs(version_dir, checks, recipe)
         try:
             raw = await asyncio.to_thread(self._evaluator(recipe), inputs=inputs, outputs=files,

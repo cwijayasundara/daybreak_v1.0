@@ -8,13 +8,13 @@ import socket
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Literal
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Response
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from langchain_core.messages import AIMessage, AIMessageChunk, BaseMessage, HumanMessage, ToolMessage
 from pydantic import BaseModel, Field
 
+from daybreak.app_sandbox import APP_HEADERS, PAGE_HEADERS, AppSessions, SandboxOrigin, app_page
 from daybreak.appstore import AppStore, Blocked, NotFound
 from daybreak.browser_check import BrowserChecker
 from daybreak.catalogue import load_catalogue
@@ -26,10 +26,9 @@ from daybreak.enterprise_data import USERS, AccessDenied, BadQuery, EnterpriseDa
 from daybreak.persistence import memory_namespace, open_persistence
 from daybreak.recipe import Recipe, RecipeError, from_template, legacy_recipe, normalize, stale_parts
 from daybreak.runtime_calls import RuntimeCaller, data_gate
+from daybreak.sign_in import COOKIE, SESSION_SECONDS, LoginSessions
 
 SDK = Path(__file__).parent / "sdk" / "daybreak.js"
-APP_CSP = ("default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-           "img-src 'self' data:; connect-src 'self'; frame-ancestors 'self'")
 
 
 class Platform:
@@ -39,6 +38,8 @@ class Platform:
         self.store = AppStore(settings.data_dir, settings.slots,
                               open_database(settings.database_url, settings.data_dir, settings.registry_schema),
                               open_object_store(settings))
+        self.logins = LoginSessions(self.store.db)
+        self.app_sessions = AppSessions(self.store.db)
         self.data = EnterpriseData(settings.data_dir / "enterprise.db")
         self.catalogue = load_catalogue(settings.catalogue_dir, settings.skills_dir)
         self.caller = RuntimeCaller(self.catalogue, settings, self.data)
@@ -117,12 +118,13 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
                 p.store.db.close()
 
     api = FastAPI(title="Daybreak", lifespan=lifespan)
+    api.add_middleware(SandboxOrigin)
 
     def P(request: Request) -> Platform:
         return request.app.state.platform
 
     def current_user(request: Request) -> dict:
-        user = request.cookies.get("daybreak_user")
+        user = P(request).logins.user_of(request.cookies.get(COOKIE))
         if user not in USERS:
             raise HTTPException(401, "not signed in")
         return EnterpriseData.user(user)
@@ -141,19 +143,29 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         user: str
 
     @api.get("/api/users")
-    def users():
+    def users(request: Request):
+        if not P(request).settings.dev_login:
+            return []
         return [{"id": k, "name": v["name"], "title": v["title"]} for k, v in USERS.items()]
 
     @api.post("/api/login")
-    def login(body: Login, response: Response):
+    def login(body: Login, request: Request, response: Response):
+        p = P(request)
+        if not p.settings.dev_login:
+            raise HTTPException(403, "password-free sign-in is off on this server (DAYBREAK_DEV_LOGIN)")
         if body.user not in USERS:
             raise HTTPException(400, "unknown user")
-        response.set_cookie("daybreak_user", body.user, httponly=True, samesite="lax")
+        response.set_cookie(COOKIE, p.logins.open(body.user), max_age=SESSION_SECONDS, httponly=True, samesite="lax",
+                            secure=p.settings.public_url.startswith("https://"))
         return EnterpriseData.user(body.user)
 
     @api.post("/api/logout")
-    def logout(response: Response):
-        response.delete_cookie("daybreak_user")
+    def logout(request: Request, response: Response):
+        p, token = P(request), request.cookies.get(COOKIE)
+        if user := p.logins.user_of(token):
+            p.logins.end(token)
+            p.app_sessions.end_all(user)   # apps left open in other tabs stop reading data too
+        response.delete_cookie(COOKIE)
         return {"ok": True}
 
     @api.get("/api/me")
@@ -481,7 +493,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         return StreamingResponse(events(), media_type="text/event-stream",
                                  headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
-    # ---- data API used by running apps: always as the viewer ----
+    # ---- data API: as the signed-in person (the platform's own pages) ----
     class Query(BaseModel):
         dataset: str
         filters: dict | None = None
@@ -508,23 +520,6 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             pass
         raise HTTPException(404, "no such app")
 
-    def gate_data(request: Request, user: dict) -> None:
-        """A running app sends X-Daybreak-App: <app_id>:<where>:<n>. If it resolves for this viewer and that version
-        has a recipe, the recipe must allow the matching enterprise-data tool. Otherwise behave as before."""
-        ctx = request.headers.get("x-daybreak-app")
-        if not ctx:
-            return
-        p = P(request)
-        try:
-            app_id, where, n = ctx.rsplit(":", 2)
-            n = running_version(p, app_id, where, int(n), user)
-        except (ValueError, HTTPException):
-            return
-        raw = p.store.version_recipe(app_id, n)
-        reason = data_gate(p.catalogue, None if raw is None else Recipe.from_json(raw), request.url.path)
-        if reason:
-            raise HTTPException(403, reason)
-
     def data_call(fn):
         try:
             return fn()
@@ -533,36 +528,94 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         except BadQuery as e:
             raise HTTPException(400, str(e))
 
+    def audited(p: Platform, user: dict, app_id: str | None, call: str, dataset: str | None, fn):
+        """Run a data read and record who read which dataset, and the outcome. Never the filters or the rows."""
+        status = 500
+        try:
+            out = fn()
+            status = 200
+            return out
+        except HTTPException as e:
+            status = e.status_code
+            raise
+        finally:
+            p.store.audit(user["id"], app_id, "app_data" if app_id else "data_read",
+                          {"call": call, "dataset": dataset and dataset[:100], "status": status})
+
     @api.get("/api/data/datasets")
     def datasets(request: Request, user: dict = Depends(current_user)):
-        gate_data(request, user)
-        return data_call(lambda: P(request).data.list_datasets(user["id"]))
+        p = P(request)
+        return audited(p, user, None, "datasets", None, lambda: data_call(lambda: p.data.list_datasets(user["id"])))
 
     @api.get("/api/data/describe/{dataset}")
     def describe(dataset: str, request: Request, user: dict = Depends(current_user)):
-        gate_data(request, user)
-        return data_call(lambda: P(request).data.describe(user["id"], dataset))
+        p = P(request)
+        return audited(p, user, None, "describe", dataset,
+                       lambda: data_call(lambda: p.data.describe(user["id"], dataset)))
 
     @api.post("/api/data/query")
     def query(q: Query, request: Request, user: dict = Depends(current_user)):
-        gate_data(request, user)
-        return data_call(lambda: P(request).data.query(user["id"], q.dataset, q.filters, q.groupBy,
-                                                        q.metrics, q.orderBy, q.limit))
+        p = P(request)
+        return audited(p, user, None, "query", q.dataset, lambda: data_call(lambda: p.data.query(
+            user["id"], q.dataset, q.filters, q.groupBy, q.metrics, q.orderBy, q.limit)))
 
-    # ---- runtime tool calls from a running app: always as the viewer ----
+    # ---- runtime API for running apps: the token in the path says who is viewing and which app this is ----
+    class AppSession(BaseModel):
+        user: dict
+        app_id: str
+        version: int
+
+    def app_session(token: str, request: Request) -> AppSession:
+        p = P(request)
+        found = p.app_sessions.find(token)
+        if found is None or found["user_id"] not in USERS:
+            raise HTTPException(401, "this app's session has ended; reload the page")
+        user = EnterpriseData.user(found["user_id"])
+        version = running_version(p, found["app_id"], found["place"], found["n"], user)   # access may have changed
+        return AppSession(user=user, app_id=found["app_id"], version=version)
+
+    def gated_data(request: Request, s: AppSession, call: str, dataset: str | None, fn):
+        """If the version has a recipe, the recipe must allow the matching enterprise-data tool."""
+        p = P(request)
+
+        def read():
+            raw = p.store.version_recipe(s.app_id, s.version)
+            path = f"/api/data/{call}" + (f"/{dataset}" if call == "describe" else "")
+            reason = data_gate(p.catalogue, None if raw is None else Recipe.from_json(raw), path)
+            if reason:
+                raise HTTPException(403, reason)
+            return data_call(fn)
+        return audited(p, s.user, s.app_id, call, dataset, read)
+
+    @api.get("/apps/run/{token}/api/me")
+    def app_me(s: AppSession = Depends(app_session)):
+        return s.user
+
+    @api.get("/apps/run/{token}/api/data/datasets")
+    def app_datasets(request: Request, s: AppSession = Depends(app_session)):
+        return gated_data(request, s, "datasets", None, lambda: P(request).data.list_datasets(s.user["id"]))
+
+    @api.get("/apps/run/{token}/api/data/describe/{dataset}")
+    def app_describe(dataset: str, request: Request, s: AppSession = Depends(app_session)):
+        return gated_data(request, s, "describe", dataset,
+                          lambda: P(request).data.describe(s.user["id"], dataset))
+
+    @api.post("/apps/run/{token}/api/data/query")
+    def app_query(q: Query, request: Request, s: AppSession = Depends(app_session)):
+        return gated_data(request, s, "query", q.dataset, lambda: P(request).data.query(
+            s.user["id"], q.dataset, q.filters, q.groupBy, q.metrics, q.orderBy, q.limit))
+
     class Call(BaseModel):
-        where: Literal["live", "slot", "v"]
-        n: int = 0
         server: str
         tool: str
         args: dict = Field(default_factory=dict)
 
-    @api.post("/api/apps/{app_id}/call")
-    async def call(app_id: str, body: Call, request: Request, user: dict = Depends(current_user)):
+    @api.post("/apps/run/{token}/api/call")
+    async def app_call(body: Call, request: Request, s: AppSession = Depends(app_session)):
         p = P(request)
-        n = running_version(p, app_id, body.where, body.n, user)
-        status, result = await p.caller.call(user, p.version_recipe_of(app_id, n), body.server, body.tool, body.args)
-        p.store.audit(user["id"], app_id, "app_call", {"server": body.server, "tool": body.tool, "status": status})
+        status, result = await p.caller.call(s.user, p.version_recipe_of(s.app_id, s.version), body.server, body.tool,
+                                             body.args)
+        p.store.audit(s.user["id"], s.app_id, "app_call", {"server": body.server, "tool": body.tool, "status": status})
         return JSONResponse(result, status_code=status)
 
     # ---- hosting ----
@@ -574,14 +627,21 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
     def sdk():
         return FileResponse(SDK, media_type="text/javascript")
 
-    def serve(p: Platform, app_id: str, n: int, path: str) -> Response:
-        found = p.store.read_version_file(app_id, n, path)
+    @api.get("/apps/run/{token}/f/{path:path}")
+    def app_file(path: str, request: Request, s: AppSession = Depends(app_session)):
+        found = P(request).store.read_version_file(s.app_id, s.version, path)
         if found is None:
             raise HTTPException(404, "not found")
         name, data = found
-        media = mimetypes.guess_type(name)[0] or "application/octet-stream"
-        return Response(data, media_type=media,
-                        headers={"Content-Security-Policy": APP_CSP, "Cache-Control": "no-store"})
+        return Response(data, media_type=mimetypes.guess_type(name)[0] or "application/octet-stream", headers=APP_HEADERS)
+
+    def open_app(request: Request, user: dict, app: dict, place: str, n: int, version: int, path: str) -> Response:
+        """The platform page that runs the app in a sandboxed frame. App code is never served from here."""
+        p = P(request)
+        if p.store.read_version_file(app["id"], version, path) is None:
+            raise HTTPException(404, "not found")
+        token = p.app_sessions.open(user["id"], app["id"], place, n)
+        return HTMLResponse(app_page(app["name"], token, path, request.url.query), headers=PAGE_HEADERS)
 
     @api.get("/api/apps/{app_id}/versions/{n}/screenshots/{name}")
     def screenshot(app_id: str, n: int, name: str, request: Request, app: dict = Depends(owned_app)):
@@ -593,15 +653,17 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
         return Response(data, media_type="image/png", headers={"Cache-Control": "no-store"})
 
     @api.get("/apps/{app_id}/slot/{slot}/{path:path}")
-    def slot_file(app_id: str, slot: int, path: str, request: Request, app: dict = Depends(owned_app)):
+    def slot_file(app_id: str, slot: int, path: str, request: Request, app: dict = Depends(owned_app),
+                  user: dict = Depends(current_user)):
         n = P(request).store.slots_of(app_id).get(slot)
         if n is None:
             raise HTTPException(404, "nothing staged in that slot")
-        return serve(P(request), app_id, n, path)
+        return open_app(request, user, app, "slot", slot, n, path)
 
     @api.get("/apps/{app_id}/v/{n}/{path:path}")
-    def version_file(app_id: str, n: int, path: str, request: Request, app: dict = Depends(owned_app)):
-        return serve(P(request), app_id, n, path)
+    def version_file(app_id: str, n: int, path: str, request: Request, app: dict = Depends(owned_app),
+                     user: dict = Depends(current_user)):
+        return open_app(request, user, app, "v", n, n, path)
 
     @api.get("/apps/{app_id}/live/{path:path}")
     def live_file(app_id: str, path: str, request: Request, user: dict = Depends(current_user)):
@@ -612,7 +674,7 @@ def create_app(settings: Settings | None = None, platform: Platform | None = Non
             raise HTTPException(404, "no such app")
         if not p.store.can_view(app, user["id"], user["groups"]) or app["published_version"] is None:
             raise HTTPException(404, "no such app")
-        return serve(p, app_id, app["published_version"], path)
+        return open_app(request, user, app, "live", 0, app["published_version"], path)
 
     # ---- web UI (built by `npm run build` in web/) ----
     @api.get("/{path:path}", include_in_schema=False)

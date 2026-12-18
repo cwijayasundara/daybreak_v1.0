@@ -207,3 +207,37 @@ async def test_http_watches(registry_settings):
         assert alice.post(f"/api/lanterns/{lantern['id']}/watches/{wid}/delete").json() == []
     finally:
         p.store.db.close()
+
+
+async def test_a_failed_run_keeps_the_change_and_its_baseline(watches, lanterns, runner, agent, data):
+    lantern = lanterns.create("alice", "Deals", "x")
+    w = watches.add(lantern["id"], "Big deals", BIG)
+    add_order(data, "SO-A")
+    assert watches.check(w["id"], now=later()) == "changed"
+    agent.fail = RuntimeError("down")
+    assert (await runner.run_once(lantern["id"]))["status"] == "error"
+    add_order(data, "SO-B")                                              # more happens before the retry
+    assert watches.check(w["id"], now=later(40)) == "changed"
+    pending = lanterns.pending_events(lantern["id"])
+    assert len(pending) == 1 and pending[0]["payload"]["counts"]["added"] == 2
+    agent.fail = None
+    assert (await runner.run_once(lantern["id"], now=later(60)))["status"] == "ok"
+    assert "SO-A" in agent.prompts[-1] and "SO-B" in agent.prompts[-1]
+    assert watches.check(w["id"], now=later(80)) == "unchanged"          # success moves the baseline
+
+
+async def test_a_watch_is_not_checked_while_its_change_is_being_handled(watches, lanterns, runner, agent, data):
+    lantern = lanterns.create("alice", "Deals", "x")
+    w = watches.add(lantern["id"], "Big deals", BIG)
+    add_order(data, "SO-A")
+    watches.check(w["id"], now=later())
+    during = []
+
+    def script(_tools):
+        add_order(data, "SO-B")
+        during.append(watches.check(w["id"], now=later(40)))
+    agent.script = script
+    await runner.run_once(lantern["id"])
+    assert during == ["skipped"] and lanterns.pending_events(lantern["id"]) == []
+    assert watches.check(w["id"], now=later(40)) == "changed"            # the later change is still reported
+    assert lanterns.pending_events(lantern["id"])[0]["payload"]["counts"]["added"] == 1

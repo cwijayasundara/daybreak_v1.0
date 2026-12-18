@@ -16,7 +16,7 @@ _DATA_PATHS = {"/api/data/datasets": "list_datasets", "/api/data/query": "query_
 
 
 def data_gate(catalogue: Catalogue, recipe: Recipe | None, path: str) -> str | None:
-    """Why a running app may not use this /api/data path (None: allowed). Legacy apps (no recipe) are allowed."""
+    """Why a running app may not use this data path (named as under its runtime API) (None: allowed). Legacy apps (no recipe) are allowed."""
     if recipe is None:
         return None
     tool = _DATA_PATHS.get(path)

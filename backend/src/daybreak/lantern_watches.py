@@ -6,7 +6,7 @@ saw becomes one "data_changed" event with a diff: rows added, removed and change
 the Lantern is busy, paused or over budget stay one up-to-date event per watch, never a flood.
 
 State per watch: base_* is what the Lantern has been told about (the baseline it last saw), cur_* is the latest
-result. The base moves forward when a run picks up the watch's event, or silently for changes the watch ignores
+result. The base moves forward when a run that was given the watch's event succeeds, or silently for changes the watch ignores
 (wake_on = "rows_added" and nothing was added).
 """
 from __future__ import annotations
@@ -134,6 +134,8 @@ class LanternWatches:
     def check(self, watch_id: int, now: float | None = None) -> str:
         """Check one watch. Returns what happened: skipped | unchanged | changed | ignored | reverted | error."""
         now = now or time.time()
+        if self._being_handled(watch_id):   # compare again once the run has succeeded or failed
+            return "skipped"
         claimed = self._x("UPDATE lantern_watches SET next_check_at = ? + every_minutes * 60 "
                           "WHERE id = ? AND next_check_at <= ? RETURNING *", (now, watch_id, now))
         if not claimed:            # another server got it first
@@ -180,8 +182,14 @@ class LanternWatches:
                 return e
         return None
 
+    def _being_handled(self, watch_id: int) -> bool:
+        rows = self._x("SELECT e.payload FROM lantern_events e JOIN lantern_runs r ON r.id = e.run_id "
+                       "JOIN lantern_watches w ON w.lantern_id = e.lantern_id "
+                       "WHERE w.id = ? AND e.kind = 'data_changed' AND r.status = 'running'", (watch_id,))
+        return any(json.loads(r["payload"]).get("watch_id") == watch_id for r in rows)
+
     def acknowledge(self, events: list[dict]) -> None:
-        """A run picked these events up: what it saw becomes the new baseline."""
+        """A run handled these events: what it saw becomes the new baseline."""
         for e in events:
             if e["kind"] == "data_changed":
                 self._x("UPDATE lantern_watches SET base_hash = cur_hash, base_rows = cur_rows "
@@ -196,7 +204,7 @@ class LanternWatches:
 
 def describe_change(p: dict) -> str:
     c = p["counts"]
-    lines = [f"- data_changed: watch #{p['watch_id']} \"{p['name']}\" on {p['query'].get('dataset')} "
+    lines = [f"- data_changed: watch #{p['watch_id']} {json.dumps(p['name'])} on {p['query'].get('dataset')} "
              f"(query {json.dumps({k: v for k, v in p['query'].items() if k != 'dataset'})}): "
              f"{c['added']} added, {c['removed']} removed, {c['changed']} changed "
              f"({c['rows_before']} -> {c['rows_after']} rows). Columns: {p['columns']}."]

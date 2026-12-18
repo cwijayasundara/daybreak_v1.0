@@ -51,7 +51,7 @@ async def test_publish_share_and_live_access(client_for, platform):
     assert alice.post(f"/api/apps/{app['id']}/share", json={"principal": "sales"}).status_code == 200
 
     live = bob.get(f"/apps/{app['id']}/live/")
-    assert live.status_code == 200 and "default-src 'self'" in live.headers["content-security-policy"]
+    assert live.status_code == 200 and "<iframe" in live.text              # isolation: see test_app_isolation.py
     assert carol.get(f"/apps/{app['id']}/live/").status_code == 404        # not shared with support
     assert [a["id"] for a in bob.get("/api/apps").json()] == [app["id"]]
     assert carol.get("/api/apps").json() == []

@@ -14,7 +14,7 @@ from langgraph.store.base import BaseStore
 
 from daybreak.appstore import AppStore
 from daybreak.browser_check import BrowserChecker
-from daybreak.catalogue import Catalogue, load_catalogue
+from daybreak.catalogue import Catalogue, ServerDef, load_catalogue
 from daybreak.config import Settings
 from daybreak.judge import Judge
 from daybreak.models import make_model
@@ -81,11 +81,12 @@ def build_system_prompt(owner_name: str, recipe: Recipe, catalogue: Catalogue) -
     return "\n\n".join(out) + "\n"
 
 
-def _server_env(owner: str, settings: Settings) -> dict[str, str]:
-    """The environment of a stdio tool server: the acting owner, the data, and what connected servers need."""
+def _server_env(owner: str, settings: Settings, server: ServerDef | None = None) -> dict[str, str]:
+    """The environment of a stdio tool server: the acting owner, the data, and only the secrets its catalogue entry
+    requires. DAYBREAK_DOTENV=off stops it from reading the rest out of the .env files."""
     env = {"DAYBREAK_ACTING_USER": owner, "DAYBREAK_DATA_DIR": str(settings.data_dir),
-           "PATH": os.environ.get("PATH", "")}
-    if settings.slack_bot_token:
+           "PATH": os.environ.get("PATH", ""), "DAYBREAK_DOTENV": "off"}
+    if settings.slack_bot_token and server is not None and "slack_bot_token" in server.requires:
         env |= {"DAYBREAK_SLACK_BOT_TOKEN": settings.slack_bot_token, "DAYBREAK_SLACK_API_URL": settings.slack_api_url,
                 "DAYBREAK_SLACK_USERS": ",".join(f"{u}={m}" for u, m in settings.slack_users)}
     return env
@@ -95,10 +96,9 @@ async def recipe_tools(owner: str, recipe: Recipe, catalogue: Catalogue, setting
     """The recipe's MCP tools, one stdio server per recipe server, acting as the app owner."""
     if not recipe.servers:
         return []
-    env = _server_env(owner, settings)
     client = MultiServerMCPClient({
         sid: {"transport": "stdio", "command": sys.executable, "args": ["-m", "daybreak.servers.stdio", sid],
-              "env": env}
+              "env": _server_env(owner, settings, catalogue.servers.get(sid))}
         for sid in recipe.servers
     })
     out = []
@@ -200,8 +200,7 @@ async def data_tools(owner: str, settings: Settings) -> list:
             "transport": "stdio",
             "command": sys.executable,
             "args": ["-m", "daybreak.mcp_server"],
-            "env": {"DAYBREAK_ACTING_USER": owner, "DAYBREAK_DATA_DIR": str(settings.data_dir),
-                    "PATH": os.environ.get("PATH", "")},
+            "env": _server_env(owner, settings),
         }
     })
     return await client.get_tools()

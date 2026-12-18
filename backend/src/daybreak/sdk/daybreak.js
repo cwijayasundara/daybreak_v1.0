@@ -1,18 +1,19 @@
 // Daybreak app SDK. Apps load this from /sdk/daybreak.js and never hold credentials:
 // every call runs as the person viewing the app.
 (function () {
-  // Which app is this page? /apps/<app>/(live|slot/<n>|v/<n>)/... -> {app, where, n}; null elsewhere.
-  function context() {
-    const m = /^\/apps\/([^/]+)\/(live|slot|v)(?:\/(\d+))?\//.exec(location.pathname);
-    return m ? { app: m[1], where: m[2], n: m[3] ? Number(m[3]) : 0 } : null;
-  }
+  // Apps run in a sandbox without the viewer's sign-in. The page address, /apps/run/<token>/f/..., carries the only
+  // credential an app has: a token for this viewer and this app, good for the calls below and nothing else.
+  const found = /^\/apps\/run\/[^/]+(?=\/f\/)/.exec(location.pathname);
+  const api = found ? found[0] + "/api" : null;
 
   async function call(path, body) {
-    const ctx = context();
-    const headers = ctx ? { "X-Daybreak-App": ctx.app + ":" + ctx.where + ":" + ctx.n } : {};
-    if (body !== undefined) headers["Content-Type"] = "application/json";
-    const res = await fetch(path, body === undefined ? { headers } : {
-      method: "POST", headers, body: JSON.stringify(body),
+    if (!api) {
+      const err = new Error("The daybreak SDK works only inside a Daybreak app");
+      err.status = 400;
+      throw err;
+    }
+    const res = await fetch(api + path, body === undefined ? {} : {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -56,23 +57,13 @@
   }
 
   window.daybreak = {
-    me: () => call("/api/me"),
-    datasets: () => call("/api/data/datasets"),
-    describe: (dataset) => call("/api/data/describe/" + encodeURIComponent(dataset)),
+    me: () => call("/me"),
+    datasets: () => call("/data/datasets"),
+    describe: (dataset) => call("/data/describe/" + encodeURIComponent(dataset)),
     // query("sales_orders", {filters, groupBy, metrics, orderBy, limit}) -> {columns, rows, row_count, row_filter}
-    query: (dataset, q) => call("/api/data/query", Object.assign({ dataset }, q || {})),
+    query: (dataset, q) => call("/data/query", Object.assign({ dataset }, q || {})),
     // call("slack-read", "list_my_channels", {}) runs a read-only tool from the app's recipe, as the viewer.
-    call: (server, tool, args) => {
-      const ctx = context();
-      if (!ctx) {
-        const err = new Error("daybreak.call works only inside a Daybreak app");
-        err.status = 400;
-        return Promise.reject(err);
-      }
-      return call("/api/apps/" + encodeURIComponent(ctx.app) + "/call",
-        { where: ctx.where, n: ctx.n, server, tool, args: args || {} });
-    },
-    _context: context,
+    call: (server, tool, args) => call("/call", { server, tool, args: args || {} }),
     barChart,
   };
   // Apps built before the rename use window.vibe (and load /sdk/vibe.js, served as an alias).

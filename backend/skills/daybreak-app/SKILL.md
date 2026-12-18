@@ -18,6 +18,7 @@ An app is a small static web app: plain HTML, CSS and JavaScript, no build step,
 - Read data only with `window.daybreak`. Never hard-code, paste or embed rows from the data in any file.
 - No external URLs: no CDNs, web fonts, images or APIs from other sites. They are blocked.
 - No credentials or tokens anywhere.
+- Apps run in a sandbox: `localStorage`, `sessionStorage`, cookies, popups and the platform's own pages and APIs are unavailable. Keep state in memory or in the page's query string.
 - Show a loading state, an empty state, and the error message when `daybreak.query` throws (status 403 means the viewer lacks access).
 - Show who is viewing (`(await daybreak.me()).name`) and the row filter the platform applied (`result.row_filter`), so viewers understand why their numbers may differ from a colleague's.
 

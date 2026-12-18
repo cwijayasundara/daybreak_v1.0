@@ -1,3 +1,5 @@
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -45,6 +47,13 @@ def live_app(alice, platform, recipe, share_with="sales"):
     if share_with:
         assert alice.post(f"/api/apps/{app['id']}/share", json={"principal": share_with}).status_code == 200
     return app
+
+
+def api_base(client, app_id, where="live"):
+    """The runtime API a running app was given when this person opened it."""
+    page = client.get(f"/apps/{app_id}/{where}/")
+    assert page.status_code == 200
+    return re.search(r' src="(/apps/run/[^/]+)/f/', page.text).group(1) + "/api"
 
 
 def test_catalogue_endpoint(client_for, registry_settings, platform):
@@ -171,11 +180,10 @@ def test_accept_suggestion_on_legacy_app_starts_from_legacy_recipe(client_for, p
 async def test_call_route_runs_as_viewer_and_respects_recipe(client_for, platform):
     alice, bob = client_for("alice"), client_for("bob")
     app = live_app(alice, platform, PEOPLE)
-    call = f"/api/apps/{app['id']}/call"
-    r = bob.post(call, json={"where": "live", "n": 999, "server": "people-directory", "tool": "list_people", "args": {}})
+    call = api_base(bob, app["id"]) + "/call"
+    r = bob.post(call, json={"server": "people-directory", "tool": "list_people", "args": {}})
     assert r.status_code == 200 and r.json() and all("email" not in p for p in r.json())
-    r = bob.post(call, json={"where": "live", "n": 1, "server": "people-directory", "tool": "get_person",
-                             "args": {"id": "alice"}})
+    r = bob.post(call, json={"server": "people-directory", "tool": "get_person", "args": {"id": "alice"}})
     assert r.status_code == 403 and "not in this app's recipe" in r.json()["detail"]
     audit = [e for e in platform.store.audit_log(app["id"]) if e["action"] == "app_call"]
     assert [(e["actor"], e["detail"]) for e in reversed(audit)] == [
@@ -187,54 +195,47 @@ async def test_call_route_tools_act_as_the_viewer(client_for, platform):
     rec = {"template": "blank", "servers": {"enterprise-data": ["whoami"]}, "skills": [], "prompt": "plain"}
     alice, bob = client_for("alice"), client_for("bob")
     app = live_app(alice, platform, rec)
-    body = {"where": "live", "n": 0, "server": "enterprise-data", "tool": "whoami", "args": {}}
-    assert bob.post(f"/api/apps/{app['id']}/call", json=body).json()["id"] == "bob"
-    assert alice.post(f"/api/apps/{app['id']}/call", json=body).json()["id"] == "alice"
+    body = {"server": "enterprise-data", "tool": "whoami", "args": {}}
+    for client, who in ((bob, "bob"), (alice, "alice")):
+        base = api_base(client, app["id"])
+        # the token decides, not whoever's cookie comes along
+        assert bob.post(base + "/call", json=body).json()["id"] == who
 
 
 async def test_call_route_access_and_bad_args(client_for, platform):
     alice, bob, carol = client_for("alice"), client_for("bob"), client_for("carol")
     app = live_app(alice, platform, PEOPLE)
-    call = f"/api/apps/{app['id']}/call"
     ok = {"server": "people-directory", "tool": "list_people", "args": {}}
-    r = carol.post(call, json={"where": "live", "n": 1, **ok})
-    assert r.status_code == 404 and r.json()["detail"] == "no such app"
-    for where in ("slot", "v"):
-        r = bob.post(call, json={"where": where, "n": 1, **ok})
-        assert r.status_code == 404 and r.json()["detail"] == "no such app"
-        assert alice.post(call, json={"where": where, "n": 1, **ok}).status_code == 200
-    assert alice.post(call, json={"where": "slot", "n": 7, **ok}).status_code == 404
-    assert alice.post(call, json={"where": "v", "n": 99, **ok}).status_code == 404
-    assert bob.post("/api/apps/missing-app/call", json={"where": "live", "n": 1, **ok}).status_code == 404
-    r = bob.post(call, json={"where": "live", "n": 1, **ok, "args": {"group": 5, "x": 1}})
+    assert carol.get(f"/apps/{app['id']}/live/").status_code == 404
+    for where in ("slot/1", "v/1"):
+        assert bob.get(f"/apps/{app['id']}/{where}/").status_code == 403
+        assert alice.post(api_base(alice, app["id"], where) + "/call", json=ok).status_code == 200
+    assert alice.get(f"/apps/{app['id']}/slot/7/").status_code == 404
+    assert alice.get(f"/apps/{app['id']}/v/99/").status_code == 404
+    assert bob.post("/apps/run/garbage/api/call", json=ok).status_code == 401
+    r = bob.post(api_base(bob, app["id"]) + "/call", json={**ok, "args": {"group": 5, "x": 1}})
     assert r.status_code == 400
 
     private = alice.post("/api/apps", json={"name": "Unpublished", "recipe": PEOPLE}).json()
     frozen_version(platform, private["id"])
-    r = alice.post(f"/api/apps/{private['id']}/call", json={"where": "live", "n": 1, **ok})
-    assert r.status_code == 404  # nothing live yet, even for the owner
+    assert alice.get(f"/apps/{private['id']}/live/").status_code == 404  # nothing live yet, even for the owner
 
 
 async def test_data_route_gated_by_recipe(client_for, platform):
     alice, bob = client_for("alice"), client_for("bob")
     app = live_app(alice, platform, BLANK)
     q = {"dataset": "sales_orders", "groupBy": ["region"], "metrics": [{"op": "count"}]}
-    hdr = {"X-Daybreak-App": f"{app['id']}:live:0"}
-    r = bob.post("/api/data/query", json=q, headers=hdr)
+    base = api_base(bob, app["id"])
+    r = bob.post(f"{base}/data/query", json=q)
     assert r.status_code == 403 and "not in this app's recipe" in r.json()["detail"]
-    assert bob.get("/api/data/datasets", headers=hdr).status_code == 403
-    assert bob.get("/api/data/describe/sales_orders", headers=hdr).status_code == 403
-    assert alice.post("/api/data/query", json=q, headers={"X-Daybreak-App": f"{app['id']}:slot:1"}).status_code == 403
-    assert bob.post("/api/data/query", json=q).status_code == 200
-    # a header that does not resolve for this viewer behaves as today
-    assert bob.post("/api/data/query", json=q, headers={"X-Daybreak-App": f"{app['id']}:slot:1"}).status_code == 200
-    assert bob.post("/api/data/query", json=q, headers={"X-Daybreak-App": "garbage"}).status_code == 200
+    assert bob.get(f"{base}/data/datasets").status_code == 403
+    assert bob.get(f"{base}/data/describe/sales_orders").status_code == 403
+    assert alice.post(api_base(alice, app["id"], "slot/1") + "/data/query", json=q).status_code == 403
 
     rec = {"template": "blank", "servers": {"enterprise-data": ["list_datasets"]}, "skills": [], "prompt": "plain"}
-    partial = live_app(alice, platform, rec)
-    hdr = {"X-Daybreak-App": f"{partial['id']}:live:0"}
-    assert bob.get("/api/data/datasets", headers=hdr).status_code == 200
-    assert bob.post("/api/data/query", json=q, headers=hdr).status_code == 403
+    base = api_base(bob, live_app(alice, platform, rec)["id"])
+    assert bob.get(f"{base}/data/datasets").status_code == 200
+    assert bob.post(f"{base}/data/query", json=q).status_code == 403
 
 
 async def test_legacy_app_data_calls_are_not_gated(client_for, platform):
@@ -245,15 +246,14 @@ async def test_legacy_app_data_calls_are_not_gated(client_for, platform):
     assert platform.store.version_recipe(app["id"], 1) is None
     assert alice.post(f"/api/apps/{app['id']}/publish", json={"version": 1}).status_code == 200
     assert alice.post(f"/api/apps/{app['id']}/share", json={"principal": "sales"}).status_code == 200
-    hdr = {"X-Daybreak-App": f"{app['id']}:live:0"}
+    base = api_base(bob, app["id"])
     q = {"dataset": "sales_orders", "groupBy": ["region"], "metrics": [{"op": "count"}]}
-    r = bob.post("/api/data/query", json=q, headers=hdr)
+    r = bob.post(f"{base}/data/query", json=q)
     assert r.status_code == 200 and [row[0] for row in r.json()["rows"]] == ["EMEA"]
-    assert bob.get("/api/data/datasets", headers=hdr).status_code == 200
-    assert bob.get("/api/data/describe/sales_orders", headers=hdr).status_code == 200
+    assert bob.get(f"{base}/data/datasets").status_code == 200
+    assert bob.get(f"{base}/data/describe/sales_orders").status_code == 200
     # the legacy recipe applies to runtime calls
-    body = {"where": "live", "n": 0, "server": "enterprise-data", "tool": "whoami", "args": {}}
-    assert bob.post(f"/api/apps/{app['id']}/call", json=body).json()["id"] == "bob"
+    assert bob.post(f"{base}/call", json={"server": "enterprise-data", "tool": "whoami"}).json()["id"] == "bob"
 
 
 def test_publish_stale_version_warns(client_for, platform, monkeypatch):

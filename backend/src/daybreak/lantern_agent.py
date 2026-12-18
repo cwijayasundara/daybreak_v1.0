@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 from deepagents import create_deep_agent
 from deepagents.backends import CompositeBackend, StateBackend, StoreBackend
@@ -10,7 +11,7 @@ from langchain.tools import ToolRuntime
 from langchain_core.tools import tool
 
 from daybreak.enterprise_data import USERS
-from daybreak.lanterns import LanternTools, describe_schedule
+from daybreak.lanterns import RECENT_RUNS, LanternTools, describe_schedule
 from daybreak.models import make_model
 
 SYSTEM_PROMPT = """You are "{name}", a Lantern: a persistent agent on the Daybreak platform, working for
@@ -34,8 +35,8 @@ How you work:
   send_message to anyone else, request_publish, request_share. These wait in their approvals inbox; you will see
   the decision on a later wake-up. Never say something was sent, published or shared until you see it approved.
 - Messages to others are reviewed before they reach {owner_name}: every figure must come from data you queried
-  in this same run, and only what the recipients may see (for a group, what every member may see; e.g. no
-  other regions' numbers or totals that include them). Say plainly what is proposed versus live. If the review
+  yourself in this same run (memory, files and subagents do not count: query again), and only what the recipients may see (for a group, what every member may see; e.g. no
+  other regions' numbers or totals that include them, and nothing from datasets they cannot open). Say plainly what is proposed versus live. If the review
   blocks a message, fix the blockers and try once more, or notify {owner_name} why you could not send it.
 - Messages from {owner_name} arrive as events. Answer them with notify_owner (your final reply is only a log).
 - Data watches: add_watch keeps an eye on a query for you and wakes you with a diff when its result changes,
@@ -127,23 +128,46 @@ def _plain(content) -> str:
     return json.dumps(content)
 
 
-EVIDENCE_EXCLUDE = {"send_message", "notify_owner", "request_publish", "request_share", "write_file", "edit_file"}
+# Only tools that answer from the platform's own records. An allowlist, so a new tool is not evidence until someone
+# decides it is. Files, memory, subagents and watches stay out: they can return text the Lantern wrote itself.
+EVIDENCE_TOOLS = {"whoami", "list_datasets", "describe_dataset", "query_dataset", "list_my_apps"}
+
+# The Lantern may have named a watch itself, so the name is dropped from the evidence (see describe_change).
+WATCH_NAME = re.compile(r'(- data_changed: watch #\d+) "(?:\\.|[^"\\])*"')
+
+
+def _is_error(m: ToolMessage, output: str) -> bool:
+    """Error messages quote the caller's own arguments, so they are not evidence either."""
+    if getattr(m, "status", "success") == "error":
+        return True
+    try:
+        parsed = json.loads(output)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and set(parsed) == {"error"}
 
 
 def run_evidence(messages: list) -> list[dict]:
     """What the Lantern actually saw this run, for the message reviewer: each tool result with the call that
     produced it (so the reviewer can see a query's filters, e.g. that it was limited to one region)."""
     calls = {c["id"]: c["args"] for m in messages if isinstance(m, AIMessage) for c in m.tool_calls}
-    out = [{"tool": m.name, "args": calls.get(m.tool_call_id, {}), "output": _plain(m.content)} for m in messages
-           if isinstance(m, ToolMessage) and m.name not in EVIDENCE_EXCLUDE]
-    wake = next((m for m in messages if isinstance(m, HumanMessage)), None)
-    if wake is not None and "<untrusted_webhook_payload>" in _text(wake):
+    out = []
+    for m in messages:
+        if isinstance(m, ToolMessage) and m.name in EVIDENCE_TOOLS:
+            output = _plain(m.content)
+            if not _is_error(m, output):
+                out.append({"tool": m.name, "args": calls.get(m.tool_call_id, {}), "output": output})
+    first = next((m for m in messages if isinstance(m, HumanMessage)), None)
+    # The wake-up text ends with the Lantern's own run summaries and past requests: its words, not evidence.
+    wake = _text(first).split(RECENT_RUNS, 1)[0] if first is not None else ""
+    wake = WATCH_NAME.sub(r"\1", wake)
+    if "<untrusted_webhook_payload>" in wake:
         # Outside data the Lantern was woken with: evidence of what was received, not of what is true.
-        out.insert(0, {"tool": "wake_up_events (includes unverified webhook payloads)", "args": {}, "output": _text(wake)})
-    elif wake is not None and "- data_changed:" in _text(wake):
+        out.insert(0, {"tool": "wake_up_events (includes unverified webhook payloads)", "args": {}, "output": wake})
+    elif "- data_changed:" in wake:
         # Data-change diffs come from the platform's own queries, run as the owner.
         out.insert(0, {"tool": "wake_up_events (data-change diffs from platform queries run as the owner)",
-                       "args": {}, "output": _text(wake)})
+                       "args": {}, "output": wake})
     return out
 
 

@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from conftest import FakeJudge, write_app
 from daybreak.appstore import Blocked, NotFound
 from daybreak.enterprise_data import EnterpriseData
-from daybreak.lanterns import (APPROVAL_TTL, LanternError, LanternRunner, LanternScheduler, LanternStore,
+from daybreak.lanterns import (APPROVAL_TTL, MAX_EVENT_ATTEMPTS, LanternError, LanternRunner, LanternScheduler, LanternStore,
                                build_prompt, next_run, validate_schedule)
 from daybreak.server import Platform, create_app
 from daybreak.staging import stage
@@ -444,3 +444,77 @@ async def test_no_reviewer_means_nothing_goes_out(lanterns, agent):
     lanterns.add_event(lantern["id"], "manual", {})
     run = await runner.run_once(lantern["id"])
     assert "review is unavailable" in run["log"][0]["text"] and lanterns.approvals_for(lantern["id"]) == []
+
+
+# ---------------------------------------------------------------- failed runs must not lose events
+
+async def test_events_return_after_a_failed_run_and_are_handled_on_retry(lanterns, runner, agent):
+    lantern = lanterns.create("alice", "Helper", "Answer")
+    lanterns.add_event(lantern["id"], "message", {"text": "are we on track?"})
+    agent.fail = RuntimeError("model unavailable")
+    now = time.time()
+    assert (await runner.run_once(lantern["id"], now=now))["status"] == "error"
+    assert [e["payload"]["text"] for e in lanterns.pending_events(lantern["id"])] == ["are we on track?"]
+    assert lanterns.due(now + 1) == []                                   # waits before trying again
+    agent.fail = None
+    assert lanterns.due(now + 3600) == [lantern["id"]]
+    assert (await runner.run_once(lantern["id"], now=now + 3600))["status"] == "ok"
+    assert "are we on track?" in agent.prompts[-1]
+    assert lanterns.pending_events(lantern["id"]) == []
+
+
+async def test_events_return_after_a_timeout(lanterns, agent):
+    runner = LanternRunner(lanterns, agent, timeout=0.05)
+    lantern = lanterns.create("alice", "Slow", "x")
+    lanterns.add_event(lantern["id"], "message", {"text": "hi"})
+    agent.delay = 5
+    assert "timed out" in (await runner.run_once(lantern["id"]))["error"]
+    assert len(lanterns.pending_events(lantern["id"])) == 1
+
+
+async def test_an_event_that_keeps_failing_is_dropped_with_a_notice(lanterns, runner, agent):
+    lantern = lanterns.create("alice", "Helper", "Answer")
+    lanterns.add_event(lantern["id"], "message", {"text": "poison"})
+    agent.fail = RuntimeError("boom")
+    now = time.time()
+    for i in range(MAX_EVENT_ATTEMPTS):
+        assert (await runner.run_once(lantern["id"], now=now + i * 3600))["status"] == "error"
+    assert lanterns.pending_events(lantern["id"]) == [] and lanterns.due(now + 90_000) == []
+    notice = lanterns.get(lantern["id"])["notice"]
+    assert "1 event" in notice and "boom" in notice
+
+
+async def test_a_run_cut_short_by_shutdown_keeps_its_events(lanterns, runner, agent):
+    lantern = lanterns.create("alice", "Helper", "Answer")
+    lanterns.add_event(lantern["id"], "message", {"text": "hi"})
+    agent.delay = 5
+    task = asyncio.create_task(runner.run_once(lantern["id"]))
+    while not agent.prompts:
+        await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(lanterns.pending_events(lantern["id"])) == 1
+    assert lanterns.runs(lantern["id"])[0]["status"] == "error"
+
+
+async def test_events_claimed_by_a_crashed_server_are_recovered(lanterns, runner, store):
+    lantern = lanterns.create("alice", "Helper", "Answer")
+    lanterns.add_event(lantern["id"], "message", {"text": "hi"})
+    run_id = lanterns.start_run(lantern["id"], "message")                # a server that died mid-run
+    lanterns.claim_events(lantern["id"], run_id)
+    assert store.acquire_run(f"lantern:{lantern['id']}", "alive")
+    lanterns.recover_interrupted()
+    assert lanterns.pending_events(lantern["id"]) == []                  # lease still held: the run is alive
+    store.release_run(f"lantern:{lantern['id']}", "alive")
+    lanterns.recover_interrupted()
+    assert len(lanterns.pending_events(lantern["id"])) == 1
+    assert lanterns.runs(lantern["id"])[0]["status"] == "error"
+
+
+async def test_an_oversized_run_log_does_not_break_the_history(lanterns):
+    lantern = lanterns.create("alice", "Chatty", "x")
+    run_id = lanterns.start_run(lantern["id"], "manual")
+    lanterns.finish_run(run_id, "ok", "done", None, [{"type": "tool_result", "text": "x" * 1500}] * 200)
+    log = lanterns.runs(lantern["id"])[0]["log"]
+    assert 100 < len(log) < 200 and "left out" in log[-1]["text"]

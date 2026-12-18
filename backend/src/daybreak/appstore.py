@@ -354,5 +354,7 @@ class AppStore:
                 (time.time(), actor, app_id, action, json.dumps(detail)))
 
     def audit_log(self, app_id: str) -> list[dict]:
-        rows = self._x("SELECT * FROM audit WHERE app_id = ? ORDER BY id DESC LIMIT 100", (app_id,))
+        # Data reads (one or more per page view) are kept in the table, but would push changes out of this list.
+        rows = self._x("SELECT * FROM audit WHERE app_id = ? AND action != 'app_data' ORDER BY id DESC LIMIT 100",
+                       (app_id,))
         return [{**dict(r), "detail": json.loads(r["detail"])} for r in rows]
